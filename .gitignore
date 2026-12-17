@@ -1,0 +1,28 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Raw & restored whole-slide biomedical images (NEVER commit real patient slides!)
+*.tif
+*.tiff
+*.ome.tif
+*.qptiff
+*.svs
+*.ndpi
+*.mrxs
+data/
+results/
+outputs/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

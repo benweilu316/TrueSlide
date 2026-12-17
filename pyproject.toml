@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trueslide"
+version = "2.0.0"
+description = "Physics-Grounded Zero-Hallucination Restoration, DAPI Merge & Spatial Analysis Engine for Multiplex Immunofluorescence (mIF)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "scikit-image>=0.22",
+    "opencv-python>=4.8",
+    "PyWavelets>=1.4",
+    "tifffile>=2023.9",
+    "imagecodecs>=2023.9",
+    "Pillow>=10.0",
+    "matplotlib>=3.7",
+    "torch>=2.1",
+]
+
+[project.scripts]
+trueslide = "trueslide.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["trueslide*"]

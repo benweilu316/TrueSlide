@@ -1,0 +1,71 @@
+"""
+TrueSlide: Physics-Grounded Zero-Hallucination Restoration, DAPI Merge &
+Spatial Analysis Engine for Multiplex Immunofluorescence (mIF) Whole-Slide Imaging.
+"""
+
+__version__ = "2.0.0"
+
+from .rnd_restore import (
+    make_gaussian_psf,
+    psf_to_otf,
+    range_nullspace_project,
+    gpu_nlm_joint,
+    gpu_aniso_coherence,
+    restore_tile_rnd,
+    restore_slide_rnd,
+)
+from .rl_baseline import restore_channel_rl_tv_hessian
+from .preprocessing import (
+    detect_scanner_tile_geometry,
+    flatfield_correct_channel,
+    anscombe_wavelet_denoise,
+    lower_envelope_af_unmix,
+)
+from .registration import (
+    estimate_global_rigid_dapi,
+    fit_dapi_smooth_tps_field,
+    apply_coarse_tps_warp,
+    run_registration_positive_control,
+)
+from .audit import (
+    audit_channel_restoration,
+    single_cell_fidelity_audit,
+    build_evidence_bundle,
+)
+from .downstream import analyze_tumor_immune_spatial
+from .io_ome import (
+    rgba_to_ome_int32,
+    write_pyramidal_ome_tiff,
+    read_ome_channels,
+    render_soft_composite,
+    md5_file,
+)
+
+__all__ = [
+    "__version__",
+    "make_gaussian_psf",
+    "psf_to_otf",
+    "range_nullspace_project",
+    "gpu_nlm_joint",
+    "gpu_aniso_coherence",
+    "restore_tile_rnd",
+    "restore_slide_rnd",
+    "restore_channel_rl_tv_hessian",
+    "detect_scanner_tile_geometry",
+    "flatfield_correct_channel",
+    "anscombe_wavelet_denoise",
+    "lower_envelope_af_unmix",
+    "estimate_global_rigid_dapi",
+    "fit_dapi_smooth_tps_field",
+    "apply_coarse_tps_warp",
+    "run_registration_positive_control",
+    "audit_channel_restoration",
+    "single_cell_fidelity_audit",
+    "build_evidence_bundle",
+    "analyze_tumor_immune_spatial",
+    "rgba_to_ome_int32",
+    "write_pyramidal_ome_tiff",
+    "read_ome_channels",
+    "render_soft_composite",
+    "md5_file",
+]

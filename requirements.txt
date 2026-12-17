@@ -1,0 +1,10 @@
+numpy>=1.24
+scipy>=1.11
+scikit-image>=0.22
+opencv-python>=4.8
+PyWavelets>=1.4
+tifffile>=2023.9
+imagecodecs>=2023.9
+Pillow>=10.0
+matplotlib>=3.7
+torch>=2.1
