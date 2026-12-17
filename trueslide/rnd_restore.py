@@ -265,6 +265,26 @@ def restore_tile_rnd(
     return out
 
 
+def _interp_grid_sigma(grid: np.ndarray, fy: float, fx: float) -> float:
+    """Bilinearly interpolate a spatial PSF sigma grid at normalized coordinates (fy, fx) in [0, 1]."""
+    gh, gw = grid.shape
+    if gh == 1 and gw == 1:
+        return float(grid[0, 0])
+    y = float(np.clip(fy * (gh - 1), 0.0, gh - 1))
+    x = float(np.clip(fx * (gw - 1), 0.0, gw - 1))
+    y0, x0 = int(math.floor(y)), int(math.floor(x))
+    y1, x1 = min(gh - 1, y0 + 1), min(gw - 1, x0 + 1)
+    wy, wx = y - y0, x - x0
+    val = (
+        (1.0 - wy) * (1.0 - wx) * float(grid[y0, x0])
+        + (1.0 - wy) * wx * float(grid[y0, x1])
+        + wy * (1.0 - wx) * float(grid[y1, x0])
+        + wy * wx * float(grid[y1, x1])
+    )
+    # Quantize to 0.01 px to maximize OTF cache hit rate across neighboring tiles
+    return round(val, 2)
+
+
 def restore_slide_rnd(
     channels: Sequence[np.ndarray],
     psf_sigmas: Sequence[float],
@@ -278,12 +298,14 @@ def restore_slide_rnd(
     out_dtype: str = "uint16",
     uint16_scale: Optional[float] = None,
     device: Optional[str] = None,
+    psf_sigma_grid: Optional[Sequence[np.ndarray]] = None,
     progress_cb: Optional[Callable[[int, int, float], None]] = None,
 ) -> List[np.ndarray]:
     """
-    Seamless overlap-tile full-slide joint multi-channel RND-PhyRestore v2.0.
+    Seamless overlap-tile full-slide joint multi-channel RND-PhyRestore v2.1.
 
-    Supports arbitrary integer scale (2x or 4x) and outputs either:
+    Supports arbitrary integer scale (2x or 4x), optional spatially varying tile PSF
+    grids (`psf_sigma_grid`), and outputs either:
       - `uint16` HDR (for 8-bit inputs default scale=256.0 -> 0..65280; for native 16-bit inputs scale=1.0)
       - `uint8` compact
       - `float32` raw precision
@@ -314,9 +336,15 @@ def restore_slide_rnd(
         for x0 in range(0, W, tile_core):
             x1 = min(W, x0 + tile_core)
             tiles = [padded[ci][y0 : y1 + 2 * margin, x0 : x1 + 2 * margin] for ci in range(C)]
+            if psf_sigma_grid is not None:
+                fy = 0.5 * (y0 + y1) / max(float(H), 1.0)
+                fx = 0.5 * (x0 + x1) / max(float(W), 1.0)
+                tile_sigmas = [_interp_grid_sigma(psf_sigma_grid[ci], fy, fx) for ci in range(C)]
+            else:
+                tile_sigmas = psf_sigmas
             res_list = restore_tile_rnd(
                 tiles,
-                psf_sigmas,
+                tile_sigmas,
                 max_vals=max_vals,
                 scale=scale,
                 n_outer=n_outer,

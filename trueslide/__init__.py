@@ -3,7 +3,7 @@ TrueSlide: Physics-Grounded Zero-Hallucination Restoration, DAPI Merge &
 Spatial Analysis Engine for Multiplex Immunofluorescence (mIF) Whole-Slide Imaging.
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 from .rnd_restore import (
     make_gaussian_psf,
@@ -13,6 +13,18 @@ from .rnd_restore import (
     gpu_aniso_coherence,
     restore_tile_rnd,
     restore_slide_rnd,
+)
+from .psf_calib import (
+    estimate_channel_snr,
+    calibrate_channel_psf,
+    calibrate_slide_psf,
+)
+from .verify import (
+    DEFAULT_VERIFY_THRESHOLDS,
+    compute_nullspace_decomposition,
+    verify_channel_restoration,
+    verify_slide_restoration,
+    render_verify_diagnostic_figure,
 )
 from .rl_baseline import restore_channel_rl_tv_hessian
 from .preprocessing import (
@@ -50,6 +62,14 @@ __all__ = [
     "gpu_aniso_coherence",
     "restore_tile_rnd",
     "restore_slide_rnd",
+    "estimate_channel_snr",
+    "calibrate_channel_psf",
+    "calibrate_slide_psf",
+    "DEFAULT_VERIFY_THRESHOLDS",
+    "compute_nullspace_decomposition",
+    "verify_channel_restoration",
+    "verify_slide_restoration",
+    "render_verify_diagnostic_figure",
     "restore_channel_rl_tv_hessian",
     "detect_scanner_tile_geometry",
     "flatfield_correct_channel",

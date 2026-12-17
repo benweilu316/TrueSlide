@@ -100,7 +100,7 @@ def write_pyramidal_ome_tiff(
         "PhysicalSizeY": float(phys_um_px),
         "PhysicalSizeYUnit": "µm",
         "Channel": {"Name": list(ch_names), "Color": [int(c) for c in ch_colors]},
-        "Creator": "TrueSlide v2.0 (RND-PhyRestore, Zero-Hallucination Physical Restoration)",
+        "Creator": "TrueSlide v2.1 (RND-PhyRestore, Zero-Hallucination Physical Restoration)",
     }
 
     stack_l0 = np.stack(channels, axis=0)

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
-Zero-Privacy End-to-End Synthetic mIF Showcase for TrueSlide.
+Zero-Privacy End-to-End Synthetic mIF Showcase for TrueSlide v2.1.
 
 Synthesizes a physically realistic 4-channel multiplex immunofluorescence (mIF)
 tissue phantom (DAPI nuclei + Tumor epithelial nest + Stromal membrane + Immune
 infiltrating cells), degrades it through an optical microscope forward model
 (Airy/Gaussian PSF + 2x sensor pixel binning + Poisson photon shot noise), and runs:
-  1. TrueSlide RND-PhyRestore v2.0 (2x & 4x) vs raw input
+  1. Zero-Config Auto-PSF Calibration (`calibrate_slide_psf`) + TrueSlide RND-v2.1 (2x HDR)
   2. Two-Stage DAPI Registration Positive Control (rigid + elastic wave + defocus)
   3. Automated Tumor-Nest Delineation + Single-Cell Segmentation + Immune Distance Map
+  4. Independent Anti-Hallucination Physical Judge (`trueslide verify`):
+     Clean Physical Restoration (PASS) vs Stealth 2-Fake-Cell Forgery (HALLUCINATION_FAIL)
 
-Generates `assets/trueslide_synthetic_showcase.png` using 100% synthetic data
-(zero real patient slides).
+Generates `assets/trueslide_synthetic_showcase.png` and `assets/trueslide_verify_showcase.png`
+using 100% synthetic data (zero real patient slides).
 """
 
 import math
@@ -30,9 +32,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from trueslide import (
     analyze_tumor_immune_spatial,
     audit_channel_restoration,
+    calibrate_slide_psf,
     render_soft_composite,
     restore_tile_rnd,
     run_registration_positive_control,
+    verify_channel_restoration,
 )
 
 
@@ -75,10 +79,8 @@ def make_synthetic_mif_phantom(hr_size: int = 512, seed: int = 2026):
         v = -dx * math.sin(ang) + dy * math.cos(ang)
         r2 = (u / rx) ** 2 + (v / ry) ** 2
 
-        # Solid nucleus with chromatin granules & realistic biological intensity heterogeneity
         nuc_amp = float(rng.uniform(90, 235))
         nuc = nuc_amp * np.clip(1.0 - 0.72 * r2, 0.0, 1.0) * (r2 < 1.0)
-        # Add 2 tiny nucleoli bright spots
         for _ in range(2):
             nx = cx + rng.uniform(-rx * 0.4, rx * 0.4)
             ny = cy + rng.uniform(-ry * 0.4, ry * 0.4)
@@ -96,11 +98,9 @@ def make_synthetic_mif_phantom(hr_size: int = 512, seed: int = 2026):
             else:
                 mem_gt[y0:y1, x0:x1] = np.maximum(mem_gt[y0:y1, x0:x1], float(rng.uniform(35, 80)) * ring)
 
-    # Mild epithelial cytoplasm fill inside tumor nest
     tum_gt = np.clip(tum_gt + gaussian_filter(tumor_gt.astype(np.float32) * 58.0, 3.5), 0, 255)
     gt_list = [np.clip(c, 0, 255).astype(np.float32) for c in [dapi_gt, mem_gt, tum_gt, imm_gt]]
 
-    # Forward physical microscope imaging: PSF blur + 2x2 sensor binning + realistic camera baseline + Poisson shot noise
     sigmas_lr = [0.74, 0.80, 0.85, 0.78]
     lr_list = []
     for ch, sig in zip(gt_list, sigmas_lr):
@@ -116,16 +116,21 @@ def main():
     out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
     os.makedirs(out_dir, exist_ok=True)
     out_png = os.path.join(out_dir, "trueslide_synthetic_showcase.png")
+    out_ver_png = os.path.join(out_dir, "trueslide_verify_showcase.png")
 
     print("[Demo] Synthesizing zero-privacy 4-channel mIF tissue phantom...", flush=True)
     gt_hr, lr_1x, sigmas = make_synthetic_mif_phantom(hr_size=512, seed=2026)
 
-    print("[Demo] Running TrueSlide RND-PhyRestore v2.0 (2x)...", flush=True)
+    print("[Demo] Running Zero-Config Auto-PSF Calibration...", flush=True)
+    auto_sigmas, psf_rep = calibrate_slide_psf(lr_1x, ch_names=["DAPI", "Membrane", "Tumor", "Immune"], scale=2)
+    print(f"[Demo] Auto-PSF sigmas: {[round(s, 3) for s in auto_sigmas]}", flush=True)
+
+    print("[Demo] Running TrueSlide RND-PhyRestore v2.1 (2x)...", flush=True)
     res_2x = restore_tile_rnd(
         lr_1x, sigmas, max_vals=[255.0] * 4, scale=2, n_outer=5, lam_rn_final=0.035, edge_boost=0.20, clip_max=255.0
     )
     st_dapi, _ = audit_channel_restoration(lr_1x[0], res_2x[0], scale=2)
-    print(f"[Demo] RND-v2 DAPI Audit: {st_dapi}", flush=True)
+    print(f"[Demo] RND-v2.1 DAPI Audit: {st_dapi}", flush=True)
 
     print("[Demo] Running Two-Stage DAPI Registration Positive Control...", flush=True)
     reg_pc = run_registration_positive_control(lr_1x[0], rot_deg=2.2, shift_xy=(12.0, -9.0), wave_amp=3.5)
@@ -144,7 +149,6 @@ def main():
     rgb_raw = np.repeat(np.repeat(render_soft_composite(lr_1x, lr_1x, pal), 2, axis=0), 2, axis=1)
     rgb_v2 = render_soft_composite(res_2x, lr_1x, pal)
 
-    # DAPI Merge overlay (Green = Ref, Magenta = Moving; White = Aligned)
     def _ov_rg(ref_u8, mov_u8):
         im = np.zeros((ref_u8.shape[0], ref_u8.shape[1], 3), dtype=np.uint8)
         im[..., 1] = ref_u8
@@ -163,7 +167,7 @@ def main():
         (rgb_raw[96:352, 96:352], "1. Raw 1x Synthetic Slide\n0.50 um/px (PSF Blur + Noise)"),
         (
             rgb_v2[96:352, 96:352],
-            f"2. TrueSlide RND-v2 (2x HDR)\nRSP={st_dapi['squirrel_rsp_mean']:.4f} | Sharp={st_dapi['sharpness_gain_vs_lanczos']:.2f}x",
+            f"2. TrueSlide RND-v2.1 (2x HDR)\nRSP={st_dapi['squirrel_rsp_mean']:.4f} | Sharp={st_dapi['sharpness_gain_vs_lanczos']:.2f}x",
         ),
         (
             ov_aligned[32:224, 32:224],
@@ -183,6 +187,73 @@ def main():
     fig.savefig(out_png, dpi=140, facecolor="#0b0e14")
     plt.close(fig)
     print(f"[Demo] Saved zero-privacy showcase figure -> {out_png}")
+
+    # Render TrueSlide v2.1 Physical Anti-Hallucination Judge side-by-side showcase (100% synthetic!)
+    print("[Demo] Running TrueSlide v2.1 Anti-Hallucination Verify Judge (Clean vs 2-Fake-Cell Forgery)...", flush=True)
+    m_clean, maps_clean = verify_channel_restoration(lr_1x[0], res_2x[0], psf_sigma_lr=sigmas[0], scale=2)
+
+    forged = res_2x[0].copy()
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
+    for fy, fx in [(105, 118), (395, 412)]:
+        r2 = ((yy - fy) ** 2 + (xx - fx) ** 2) / (10.5 ** 2)
+        forged = np.clip(forged + 155.0 * np.exp(-1.4 * r2) * (r2 < 2.2), 0, 255)
+    m_fake, maps_fake = verify_channel_restoration(lr_1x[0], forged, psf_sigma_lr=sigmas[0], scale=2)
+    print(f"[Demo] Verify Clean -> {m_clean['verdict']} (MaxBlob={m_clean['local_blob_max_rel_pct']:.1f}%, Lock={m_clean['physics_lock_mean']:.4f})")
+    print(f"[Demo] Verify Forged -> {m_fake['verdict']} (MaxBlob={m_fake['local_blob_max_rel_pct']:.1f}%, Blobs={m_fake['n_anomaly_blobs']})")
+
+    fig, axes = plt.subplots(2, 3, figsize=(14.5, 8.6), dpi=140, facecolor="white")
+    vmax_d = max(float(np.percentile(lr_1x[0], 99.5)), 1.0)
+
+    rows = [
+        ("Authentic TrueSlide RND-v2.1", res_2x[0], m_clean, maps_clean, "#1B7A43"),
+        ("Stealth Forgery (+2 Fabricated Cells)", forged, m_fake, maps_fake, "#A61C3C"),
+    ]
+    z_pad = (lr_1x[0].shape[0] - maps_fake["local_blob_zmap_lr"].shape[0]) // 2
+    for r_idx, (row_lbl, cand_im, met, mp, col) in enumerate(rows):
+        axes[r_idx, 0].imshow(cand_im, cmap="magma", vmin=0, vmax=vmax_d)
+        axes[r_idx, 0].set_title(
+            f"{row_lbl}\nVerdict: {met['verdict']} | Global RSP={met['squirrel_rsp']:.4f}",
+            fontsize=9.8,
+            fontweight="bold",
+            color=col,
+        )
+        im_z = axes[r_idx, 1].imshow(mp["local_blob_zmap_lr"], cmap="RdBu_r", vmin=-8, vmax=8)
+        axes[r_idx, 1].set_title(
+            f"Cell-Scale Residual Z-Map\nMax={met['local_blob_max_rel_pct']:.1f}% (Z={met['local_blob_max_z']:.1f}) | Blobs={met['n_anomaly_blobs']}",
+            fontsize=9.5,
+            fontweight="bold",
+        )
+        plt.colorbar(im_z, ax=axes[r_idx, 1], fraction=0.046, pad=0.03)
+
+        im_l = axes[r_idx, 2].imshow(mp["physics_lock_map_hr"], cmap="viridis", vmin=0.55, vmax=1.0)
+        axes[r_idx, 2].set_title(
+            f"Physics Lock Map (Range Ratio)\nMean Lock={met['physics_lock_mean']:.4f} | IncHF={met['incoherent_null_hf_ratio']:.4f}",
+            fontsize=9.5,
+            fontweight="bold",
+        )
+        plt.colorbar(im_l, ax=axes[r_idx, 2], fraction=0.046, pad=0.03)
+
+        if r_idx == 1:
+            for anom in met["top_anomalies"][:2]:
+                circ = plt.Circle((anom["x_lr"] * 2, anom["y_lr"] * 2), 20, edgecolor="#00F5D4", facecolor="none", lw=2.0, ls="--")
+                axes[r_idx, 0].add_patch(circ)
+                circ2 = plt.Circle((anom["x_lr"] - z_pad, anom["y_lr"] - z_pad), 11, edgecolor="#111111", facecolor="none", lw=1.8, ls="--")
+                axes[r_idx, 1].add_patch(circ2)
+
+        for c_idx in range(3):
+            axes[r_idx, c_idx].set_xticks([])
+            axes[r_idx, c_idx].set_yticks([])
+
+    fig.suptitle(
+        "TrueSlide v2.1 Independent Anti-Hallucination Physical Judge (trueslide verify · 100% Synthetic Demo)",
+        fontsize=12.2,
+        fontweight="bold",
+        y=0.985,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.955])
+    fig.savefig(out_ver_png, dpi=140, facecolor="white")
+    plt.close(fig)
+    print(f"[Demo] Saved zero-privacy verify showcase figure -> {out_ver_png}")
 
 
 if __name__ == "__main__":

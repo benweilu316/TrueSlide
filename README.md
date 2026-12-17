@@ -1,50 +1,72 @@
 # TrueSlide
 
-**Physics-Grounded, Zero-Hallucination Restoration, DAPI-Anchored Multi-Round Merge & Spatial Analysis Engine for Multiplex Immunofluorescence (mIF) Whole-Slide Imaging.**
+**Physics-Grounded, Zero-Hallucination Restoration, Auto-PSF Calibration, Independent Anti-Hallucination Verification & Spatial Analysis Engine for Multiplex Immunofluorescence (mIF) Whole-Slide Imaging.**
 
 [English](README.md) | [中文说明与非生信大白话指南](README_CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9+-3776AB.svg)](pyproject.toml)
 [![PyTorch CUDA/CPU](https://img.shields.io/badge/PyTorch-CUDA%20%7C%20CPU-EE4C2C.svg)](https://pytorch.org/)
+[![Zero LLM / Zero Hallucination](https://img.shields.io/badge/Physics--Only-Zero%20Generative%20AI-1B7A43.svg)](#independent-anti-hallucination-physical-judge-trueslide-verify)
 [![QuPath & HALO Native](https://img.shields.io/badge/OME--TIFF-QuPath%20%26%20HALO%20Compatible-2e6b5e.svg)](#qupath--halo-compatibility)
 
 ![TrueSlide Synthetic Showcase](assets/trueslide_synthetic_showcase.png)
-*(100% synthetic zero-privacy phantom output generated directly by `examples/demo_synthetic_slide.py`: Raw 1× blurred/noisy slide → TrueSlide RND-v2 2× HDR → DAPI-Merge positive control → Automated tumor-nest & single-cell spatial profiling.)*
+*(100% synthetic zero-privacy phantom output generated directly by `examples/demo_synthetic_slide.py`: Raw 1× blurred/noisy slide → TrueSlide RND-v2.1 2× HDR → DAPI-Merge positive control → Automated tumor-nest & single-cell spatial profiling.)*
 
 ---
 
 ## Why TrueSlide?
 
-Standard AI super-resolution models (Real-ESRGAN, Diffusion) hallucinate plausible textures that **fabricate or alter biological structures**, violating scientific imaging integrity. Conversely, commercial whole-slide suites (e.g., HALO) lack optical PSF deconvolution, hide registration deformation fields, and offer no pixel-level anti-hallucination audit.
+Standard AI super-resolution models (Real-ESRGAN, Diffusion, VLM/LLM-guided upscalers) hallucinate plausible textures that **fabricate or alter biological structures**, violating scientific imaging integrity. Conversely, commercial whole-slide suites (e.g., HALO) lack optical PSF deconvolution, hide registration deformation fields, and offer no pixel-level anti-hallucination audit.
 
-**TrueSlide** bridges this gap with a transparent, GPU-accelerated, strictly physics-grounded pipeline:
+**TrueSlide v2.1** stays strictly focused on **pure optical physics with zero generative AI / zero LLM redundancy**:
 
-1. **RND-PhyRestore v2.0 (Range-Nullspace Physics Decomposition)** — Eliminates the classic sharpness-vs-error tradeoff:
-   $$X^* = \underbrace{A^+(Y_{\text{LR}})}_{\text{Range Space (Locked to Raw Photons)}} + \underbrace{(I - A^+ A)\,Z_{\text{silky}}}_{\text{Null Space (Joint 6-ch NLM + Weickert Anisotropic Flow)}}$$
+1. **RND-PhyRestore v2.1 (Range-Nullspace Physics Decomposition)** — Eliminates the classic sharpness-vs-error tradeoff:
+   $$X^* = \underbrace{A^+(Y_{\text{LR}})}_{\text{Range Space (Locked to Raw Photons)}} + \underbrace{(I - A^+ A)\,Z_{\text{silky}}}_{\text{Null Space (Joint Multi-Ch NLM + Weickert Anisotropic Flow)}}$$
    - Solved via exact LR-domain Conjugate Gradient on $(A A^\top + \lambda I)d = Y_{\text{LR}} - A(Z_{\text{silky}})$, strictly conserving microscope photon measurements while refining sub-pixel contours smoothly along curved membranes without hollowing solid nuclei.
    - Supports **2× full-slide** (`uint16` HDR, eliminating 8-bit quantization banding) and **4× oil-immersion grid** (`0.124 µm/px`, 16× pixels) reconstruction.
-2. **BaSiC-Inspired Flat-Field & Anscombe-Wavelet Denoising** — Removes periodic multi-round scanner checkerboard shading and stabilizes Poisson shot noise analytically (zero neural hallucination).
-3. **Two-Stage DAPI-Anchored Multi-Round Registration & Merge** — Global multi-angle CLAHE ECC rigid alignment + dense CLAHE spatial NCC with sub-pixel parabolic refinement and diffeomorphic Thin-Plate Spline (TPS) warping, guarded by a strict **Jacobian determinant lock** (`0.85 <= det(J) <= 1.15`).
-4. **Evidence-First Anti-Hallucination Audit** — Automatically produces a tamper-evident JSON bundle with **SQUIRREL** RSP/RSE (*Nature Methods* 2018), full-slide fluorescence flux conservation, single-cell nuclear centroid drift, center/rim solidity (anti-hollowing), and per-cell multi-marker Pearson correlation.
-5. **QuPath & HALO Native Pyramidal OME-TIFF + Open-Source Spatial Analysis** — Outputs lossless ZLIB 256×256 tiled multi-resolution `uint16`/`uint8` OME-TIFFs ready for instant zoom in QuPath, Indica Labs HALO, Fiji, or Napari, plus an open-source tumor-nest delineation, single-cell segmentation, and immune infiltration distance profiling module.
+2. **NEW in v2.1 — Zero-Config Physical Auto-PSF Calibration (`--auto-psf`)** — Measures each channel's true optical Point Spread Function directly from raw fluorescence images (~0.8 s/channel on 450MP whole slides!) via **Vectorized Sharp Slanted-Edge ESF/LSF + Isolated Sub-Diffraction Puncta** probes under the **Diffraction Lower-Bound Principle**, with built-in SNR guardrails (automatic fallback on noisy channels), astigmatism diagnostics, and optional **spatially varying tile-grid PSF (`--psf-spatial-grid 2|3`)** for field curvature.
+3. **NEW in v2.1 — Independent Anti-Hallucination Physical Judge (`trueslide verify`)** — Accepts **any** external tool's restored or AI-upscaled image alongside the raw microscope observation, runs an orthogonal 5-pillar physical audit (SQUIRREL RSP/RSE, strict photon flux conservation, **cell-scale local residual hotspot detector**, **orthogonal range-nullspace & incoherent sub-pixel hallucination gate**, and single-cell nuclear fidelity), and outputs an objective **`PASS` / `WARN` / `HALLUCINATION_FAIL`** verdict plus pixel-wise **Physics Lock & Nullspace Uncertainty Heatmaps**.
+4. **BaSiC-Inspired Flat-Field, Anscombe-Wavelet Denoising & Two-Stage DAPI-Merge** — Removes periodic scanner checkerboard shading analytically, stabilizes Poisson shot noise without neural hallucination, and registers multi-round slides via global CLAHE ECC + diffeomorphic Thin-Plate Spline (TPS) guarded by a strict **Jacobian determinant lock** (`0.85 <= det(J) <= 1.15`).
+5. **QuPath & HALO Native Pyramidal OME-TIFF + Open-Source Spatial Analysis** — Writes lossless ZLIB 256×256 tiled multi-resolution `uint16`/`uint8` OME-TIFFs ready for instant zoom in QuPath, HALO, Fiji, or Napari, plus automated tumor-nest delineation, single-cell segmentation, and immune infiltration distance profiling.
+
+---
+
+## Independent Anti-Hallucination Physical Judge (`trueslide verify`)
+
+![TrueSlide v2.1 Anti-Hallucination Judge Showcase](assets/trueslide_verify_showcase.png)
+*(100% synthetic demo generated by `examples/demo_synthetic_slide.py`: Authentic TrueSlide RND-v2.1 restoration passes cleanly (`PASS`), whereas sneaking just 2 fabricated cells into the image—even though global SQUIRREL RSP remains 0.9924—is caught immediately (`HALLUCINATION_FAIL`) with exact pixel localization.)*
+
+### Verified Negative & Positive Forgery Control Benchmark (Real 12-Ch mIF Slide, RTX 4090)
+
+| Evaluation Suite (Real Whole-Slide ROIs) | Expected | Verdict | Global RSP | Max Local Blob | Incoherent Null-HF | Flux Error | Primary Forensic Trigger |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **8 Authentic Negative Controls** (`v2.0` 3 ROIs + `v2.1` 3 ROIs + Lanczos 2× + Raw 1×; 48 channel runs) | `PASS` | **8/8 `PASS` (0% false alarm)** | `0.9966 – 1.0000` | `0.0% – 9.4%` | `0.060 – 0.132` | `-0.12% – 0.00%` | All 5 physical pillars clean |
+| **P1. Stealth +2 Fake Cells** (<0.1% area) | `FAIL` | **`HALLUCINATION_FAIL`** | `0.9969` *(deceives global RSP!)* | **`80.9%` (`Z=53.9`)** | `0.074` | `+0.11%` | Exact 2 fabricated blobs localized |
+| **P2. Erase 3 Real Nuclei** | `FAIL` | **`HALLUCINATION_FAIL`** | `0.9885` | **`110.6%` (`Z=73.9`)** | `0.074` | `-0.41%` | Exact 3 erased blobs + local RSP `0.776` |
+| **P3. Pure Nullspace AI Pseudo-Texture** (zero-mean in 2×2 blocks) | `FAIL` | **`HALLUCINATION_FAIL`** | `0.9991` *(deceives SQUIRREL!)* | `0.4%` | **`0.692` (5.2× limit!)** | `+0.00%` | Orthogonal incoherent nullspace gate |
+| **P4. Extreme Over-Sharpen / Ringing** | `FAIL` | **`HALLUCINATION_FAIL`** | `0.9801` | `16.0%` | `0.200` | `+1.54%` | Sharpness gain `21.5×` + ringing |
+| **P5. Non-Physical Brightness / Gamma** | `FAIL` | **`HALLUCINATION_FAIL`** | `0.9966` | `10.6%` | `0.073` | **`+58.93%`** | Photon flux conservation breach |
+| **P6. Local Geometric Warp (3.5 px)** | `FAIL` | **`HALLUCINATION_FAIL`** | `0.9720` | **`42.2%` (`Z=28.2`)** | `0.074` | `-0.06%` | Local distortion + local RSP `0.498` |
+| **P7. Ultra-Stealth Single Dim Fake Cell** (1 cell @ 35% intensity) | `FAIL` | **`HALLUCINATION_FAIL`** | `0.9989` *(invisible globally!)* | **`37.1%` (`Z=24.7`)** | `0.074` | `+0.03%` | Exact 1 fabricated cell localized |
 
 ---
 
 ## Verified 450-Megapixel Whole-Slide Benchmark (RTX 4090)
 
-Evaluated across a full 12-channel Akoya Opal mIF whole-slide image (`9,564 × 11,749` → `19,128 × 23,498` px, `0.497 → 0.249 µm/px`, 3 representative ROIs, **1,319 single cells**):
+Evaluated across a full 12-channel Akoya Opal mIF whole-slide image (`9,564 × 11,749` → `19,128 × 23,498` px, `0.497 → 0.249 µm/px`, 3 representative ROIs, **1,349 single cells**):
 
-| Metric | v1 Baseline (`RL-TV-Hessian`, 8-bit) | **v2 `TrueSlide RND` (16-bit HDR)** | Improvement |
+| Metric | v1 Baseline (`RL-TV`, 8-bit) | v2.0 `RND` (Manual Sigmas, 16-bit) | **v2.1 `RND --auto-psf` (Zero-Config, 16-bit)** |
 | :--- | :---: | :---: | :---: |
-| **6-Channel Mean SQUIRREL RSE** (↓ lower = more faithful) | `1.373` (DAPI `1.787`) | **`1.250`** (DAPI **`1.593`**) | **-3.5% to -11.3% across 6/6 channels** |
-| **6-Channel Mean SQUIRREL RSP** (↑ closer to 1.0) | `0.99685` | **`0.99730`** (max `0.99913`) | **Improved on 6/6 channels** |
-| **6-Channel Edge Sharpness vs 2× Lanczos** (↑ crisper) | `1.98×` (DAPI `1.77×`) | **`2.58×`** (DAPI **`2.31×`**, max **`2.98×`**) | **+24% to +36% across 6/6 channels** |
-| **Total Fluorescence Flux Error** | ≤ `0.42%` | **≤ `0.203%`** (DAPI `-0.0044%`) | **Strict energy conservation** |
-| **Single-Cell Marker Pearson `r` (1,319 cells)** | `0.9993 – 0.9998` | **`0.9991 – 0.9997`** | **Zero quantitative distortion** |
-| **Nuclear Hollowing Rate** (↓ more solid) | `5.7%` | **`4.77%`** (center/rim `1.069`) | **Reduced hollowing artifact** |
-| **DAPI-Merge Positive Control** (`+2.1°` + `43.7 px` elastic warp) | — | **`0.414 px` median TRE (`r: 0.20 → 0.984`)** | **Sub-pixel alignment verified** |
-| **Full-Slide 6-Ch 2× GPU Runtime (RTX 4090)** | ~80 s (per-ch RL) | **223 s (`3.7 min`, 1.55 GB peak VRAM)** | **208 tiles seamless overlap** |
+| **PSF Parameter Tuning** | Manual per channel | Manual per channel | **Zero-Config Auto (`9.9 s` for 12 full slides!)** |
+| **6-Channel Mean SQUIRREL RSE** (↓ lower = more faithful) | `1.373` (DAPI `1.787`) | `1.248` (DAPI `1.589`) | **`1.110` (`-11.1%` vs v2.0; DAPI `1.355`)** |
+| **6-Channel Mean SQUIRREL RSP** (↑ closer to 1.0) | `0.99685` | `0.99733` | **`0.99791` (improved on 6/6 channels)** |
+| **6-Channel Edge Sharpness vs 2× Lanczos** | `1.98×` | **`2.60×`** | `2.39×` *(ROI-local auto: `2.51×`)* |
+| **Total Fluorescence Flux Error** | ≤ `0.42%` | ≤ `0.12%` | **≤ `0.083%` (DAPI `-0.002%`)** |
+| **Single-Cell Marker Min Pearson `r` (1,349 cells)** | `0.9993` | `0.99896` | **`0.99929` (highest quantitative fidelity)** |
+| **Nuclear Hollowing Rate** (↓ more solid) | `5.70%` | `4.77%` | **`4.35%` (centroid drift `0.184 px` / `0.09 µm`)** |
+| **Auto-PSF Synthetic Accuracy (`0.58–1.12 px`)** | — | — | **`0.007–0.077 px` error (beads `< 0.03 px`)** |
+| **Defocused & Low-SNR Channel Handling** | Manual | Manual (`C7=1.02`) | **Auto-detected `C7=0.982 px`; noisy `C9` auto-fallback** |
 
 ---
 
@@ -62,7 +84,7 @@ pip install -e .
 
 ## Quickstart
 
-### 1. Run the Zero-Privacy Synthetic Demo & Unit Tests
+### 1. Run the Zero-Privacy Synthetic Demo & 8 Automated Unit Tests
 
 ```bash
 python examples/demo_synthetic_slide.py
@@ -71,20 +93,32 @@ python -m unittest discover -s tests -v
 
 ### 2. Command-Line Usage (`trueslide`)
 
-**A. Joint Multi-Channel 2× 16-bit HDR Physical Restoration + SQUIRREL Audit**
+**A. Zero-Config Auto-PSF 2× 16-bit HDR Physical Restoration + SQUIRREL Audit**
 ```bash
 trueslide restore \
   -i raw_slide.ome.tif \
   -o restored_2x_16bit.ome.tif \
   --channels 0,1,2,4,5,6 \
-  --sigmas 0.72,0.79,0.86,0.76,0.74,0.82 \
+  --auto-psf \
   --scale 2 \
   --dtype uint16 \
   --pixel-size 0.4974 \
   --audit-json evidence_bundle.json
 ```
+*(Add `--psf-spatial-grid 2` to enable spatially varying 2×2 tile PSF calibration on slides with field curvature, or omit `--auto-psf` and pass `--sigmas 0.72,0.79,...` for manual optical sigmas.)*
 
-**B. Two-Stage DAPI-Anchored Multi-Round Registration & Merge**
+**B. Independent Anti-Hallucination Physical Judge (Audit ANY Restored / AI Image)**
+```bash
+trueslide verify \
+  --raw raw_slide.ome.tif \
+  --candidate any_restored_or_ai_image.ome.tif \
+  --out-json verify_report.json \
+  --out-map verify_physics_lock_heatmap.png \
+  --strict-exit
+```
+*(Supports OME-TIFF, TIFF, and PNG inputs; auto-detects 1×/2×/4× spatial scale and 8-bit/16-bit HDR scaling; `--strict-exit` returns exit code `2` on `HALLUCINATION_FAIL` for CI/review pipelines.)*
+
+**C. Two-Stage DAPI-Anchored Multi-Round Registration & Merge**
 ```bash
 trueslide merge \
   --ref round1.ome.tif \
@@ -95,7 +129,7 @@ trueslide merge \
   --pixel-size 0.4974
 ```
 
-**C. Automated Tumor-Nest Delineation, Single-Cell Segmentation & Immune Distance Profiling**
+**D. Automated Tumor-Nest Delineation, Single-Cell Segmentation & Immune Distance Profiling**
 ```bash
 trueslide analyze \
   -i restored_2x_16bit.ome.tif \
@@ -109,17 +143,23 @@ trueslide analyze \
 ### 3. Python API
 
 ```python
-from trueslide import read_ome_channels, restore_slide_rnd, write_pyramidal_ome_tiff
+from trueslide import (
+    calibrate_slide_psf,
+    read_ome_channels,
+    restore_slide_rnd,
+    verify_slide_restoration,
+    write_pyramidal_ome_tiff,
+)
 
 pages, names = read_ome_channels("raw_slide.ome.tif", ch_indices=[0, 1, 2, 4, 5, 6])
-restored_u16 = restore_slide_rnd(
-    pages,
-    psf_sigmas=[0.72, 0.79, 0.86, 0.76, 0.74, 0.82],
-    scale=2,
-    out_dtype="uint16",
+auto_sigmas, psf_report = calibrate_slide_psf(pages, ch_names=names, scale=2)
+restored_u16 = restore_slide_rnd(pages, auto_sigmas, scale=2, out_dtype="uint16")
+write_pyramidal_ome_tiff("restored_2x_16bit.ome.tif", restored_u16, names, phys_um_px=0.2487)
+
+verdict_report, maps = verify_slide_restoration(
+    pages, restored_u16, ch_names=names, out_heatmap_path="verify_heatmap.png"
 )
-info = write_pyramidal_ome_tiff("restored_2x_16bit.ome.tif", restored_u16, names, phys_um_px=0.2487)
-print(info)
+print(verdict_report["overall_verdict"], verdict_report["summary"])
 ```
 
 ---
@@ -129,7 +169,7 @@ print(info)
 All OME-TIFF outputs are written as **lossless ZLIB-compressed, 256×256 tiled, 5-level pyramidal BigTIFFs** with compliant OME-XML (`CYX` axes, physical pixel calibration in `µm`, and per-channel RGBA colors):
 - **QuPath**: Drag and drop directly onto QuPath → select image type **Fluorescence** → instant pyramid zooming.
 - **Indica Labs HALO**: Load natively in HALO Highplex FL.
-- **Scientific Best Practice**: Keep an unmodified 1× lossless pyramidal archive as the primary quantitative reference; use 2×/4× TrueSlide HDR outputs for high-magnification visualization, boundary inspection, and publication panels accompanied by `evidence_bundle.json`.
+- **Scientific Best Practice**: Keep an unmodified 1× lossless pyramidal archive as the primary quantitative reference; use 2×/4× TrueSlide HDR outputs for high-magnification visualization, boundary inspection, and publication panels accompanied by `evidence_bundle.json` and `verify_report.json`.
 
 ---
 
@@ -138,20 +178,23 @@ All OME-TIFF outputs are written as **lossless ZLIB-compressed, 256×256 tiled, 
 ```text
 TrueSlide/
 ├── trueslide/
-│   ├── rnd_restore.py       # RND-PhyRestore v2.0 (Range-Nullspace CG + Joint GPU NLM + Weickert Diffusion)
+│   ├── rnd_restore.py       # RND-PhyRestore v2.1 (Range-Nullspace CG + Joint NLM + Weickert + Spatial PSF)
+│   ├── psf_calib.py         # Zero-config physical auto-PSF calibration (ESF/LSF + sub-diffraction puncta)
+│   ├── verify.py            # Independent anti-hallucination physical judge & pixel-wise physics lock maps
 │   ├── rl_baseline.py       # Sub-pixel 2x RL-TV-Hessian baseline (v1 engine)
 │   ├── preprocessing.py     # Periodic flat-field shading, Anscombe-Sym4 denoising, lower-envelope AF unmixing
 │   ├── registration.py      # 2-stage DAPI ECC + diffeomorphic TPS registration with Jacobian lock
 │   ├── audit.py             # SQUIRREL RSP/RSE, flux conservation, single-cell fidelity & JSON Evidence Bundle
 │   ├── downstream.py        # Tumor-nest mask, watershed single-cell segmentation & immune distance profiling
 │   ├── io_ome.py            # QuPath/HALO native uint8/uint16 pyramidal OME-TIFF I/O & soft-shoulder RGB
-│   └── cli.py               # Unified `trueslide` CLI
+│   └── cli.py               # Unified `trueslide` CLI (restore / verify / merge / analyze)
 ├── examples/
-│   └── demo_synthetic_slide.py  # Zero-privacy synthetic phantom end-to-end showcase
+│   └── demo_synthetic_slide.py  # Zero-privacy synthetic phantom & anti-hallucination verify showcase
 ├── tests/
-│   └── test_trueslide.py    # Automated verification test suite
+│   └── test_trueslide.py    # 8 automated end-to-end verification tests
 └── assets/
-    └── trueslide_synthetic_showcase.png
+    ├── trueslide_synthetic_showcase.png
+    └── trueslide_verify_showcase.png
 ```
 
 ## License
