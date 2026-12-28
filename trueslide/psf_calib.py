@@ -1,27 +1,10 @@
-"""
-Zero-Config Physical Optical PSF Calibration (`psf_calib.py`).
+"""Estimate Gaussian PSF widths in native pixel units from fluorescence images.
 
-Estimates per-channel (and optional spatially varying tile-grid) microscope optical
-Point Spread Function standard deviation (sigma_lr, in native pixels) directly from
-the raw image — strictly physics-grounded, zero generative AI / LLM assumptions.
-
-Dual-Probe Physical Architecture (Fast Vectorized Implementation):
-  1. Sharp Slanted-Edge ESF/LSF Probe (Primary on biological tissue):
-     Extracts non-maximum-suppressed, low-curvature cellular/nuclear boundaries,
-     samples normal profiles on the *unblurred* raw image via cubic spline interpolation
-     (averaged over 3 parallel tangent slices to suppress Poisson shot noise without
-     normal-axis blur), and fits exact Gaussian Error Functions (ERF) via vectorized
-     Levenberg-Marquardt in ~20 ms.
-  2. Isolated Sub-Diffraction Puncta Probe (Primary on bead / sparse-puncta samples):
-     Detects bright, unsaturated, isolated micro-spots above local annular background,
-     rejects single-pixel hot-pixel noise, fits 2D anisotropic Gaussians, and captures
-     sub-diffraction width + optical astigmatism (sigma_x / sigma_y).
-  3. Diffraction Lower-Bound Fusion + Pixel-Binning Correction + SNR Guardrail:
-     Because finite-sized biological objects only broaden apparent widths
-     (sigma_meas = sqrt(sigma_PSF^2 + sigma_obj^2 + sigma_bin^2)), large cellular
-     blobs detected by the puncta probe cannot inflate a sharper high-confidence ESF
-     bound. Low-SNR noisy channels automatically trigger conservative fallback, and
-     applied sigmas are clamped inside a validated stability window (`sigma_bounds`).
+Two image-based probes fit edge profiles and isolated puncta. Biological
+structures have unknown intrinsic widths, so these fits are estimates rather than
+direct optical measurements. When reliable estimates disagree, keep both in the
+diagnostics and fall back to the specified prior. Use matched calibration
+standards for quantitative optical characterization.
 """
 
 import math
@@ -38,8 +21,17 @@ def estimate_channel_snr(img: np.ndarray, valid_mask: Optional[np.ndarray] = Non
     """
     Estimate robust effective SNR and noise floor using 2D Haar HH diagonal MAD
     (Donoho-Johnstone estimator). For gigapixel slides, uses strided 2x2 block sampling
-    (zero downsampling blur!) for < 30 ms execution with identical statistical accuracy.
+    to avoid resampling across sensor pixels.
     """
+    if not isinstance(img, np.ndarray) or img.ndim != 2 or not img.size:
+        raise ValueError("PSF calibration requires one nonempty 2D image per channel")
+    if img.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
+        raise ValueError("Supported image dtypes: uint8, uint16, float32, float64")
+    if img.dtype.kind == "f" and (not math.isfinite(float(img.min())) or float(img.min()) < 0
+                                  or not math.isfinite(float(img.max())) or img.max() > np.finfo(np.float32).max):
+        raise ValueError("Image values must be finite, nonnegative and representable as float32")
+    if valid_mask is not None and (valid_mask.dtype != bool or valid_mask.shape != img.shape):
+        raise ValueError("valid_mask must be a Boolean image of matching shape")
     H, W = img.shape
     # Uniformly stride-sample intact 2x2 raw pixel blocks when image is very large
     if H > 1024 or W > 1024:
@@ -145,10 +137,10 @@ def _select_representative_patches(
 
     step = max(ps, min(H, W) // 6)
     candidates = []
-    for y0 in range(0, max(1, H - ps + 1), step):
+    for y0 in sorted(set(range(0, H - ps + 1, step)) | {H - ps}):
         y1 = min(H, y0 + ps)
         y0_adj = max(0, y1 - ps)
-        for x0 in range(0, max(1, W - ps + 1), step):
+        for x0 in sorted(set(range(0, W - ps + 1, step)) | {W - ps}):
             x1 = min(W, x0 + ps)
             x0_adj = max(0, x1 - ps)
             if valid_mask is not None:
@@ -260,7 +252,9 @@ def _probe_isolated_puncta(
             ub = [bg + 0.3 * amp, 1.8 * amp, 1.2, 1.2, 2.30, 2.30]
             try:
                 res = least_squares(_resid, p0, bounds=(lb, ub), max_nfev=30)
-            except Exception:
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                continue
+            if not res.success:
                 continue
 
             b0, a0, x0, y0, sx, sy = res.x
@@ -553,6 +547,8 @@ def _probe_sharp_edges_esf(
         "n_valid": len(sigmas_edge),
         "sigma_meas": sig_meas,
         "sigma_median": float(np.median(arr_s)),
+        "sigma_q25": float(np.percentile(arr_s, 25)),
+        "sigma_q75": float(np.percentile(arr_s, 75)),
         "sigma_x": sx_est,
         "sigma_y": sy_est,
         "anisotropy_ratio": round(float(sx_est / max(sy_est, 1e-6)), 3),
@@ -569,26 +565,61 @@ def calibrate_channel_psf(
     valid_mask: Optional[np.ndarray] = None,
     patch_size: int = 512,
     max_patches: int = 6,
+    fallback_policy: str = "auto",
 ) -> Dict:
-    """
-    Zero-config physical PSF calibration for a single fluorescence channel.
+    """Estimate one Gaussian width in native pixels.
 
-    Combines sharp slanted-edge ESF/LSF fitting with isolated sub-diffraction puncta
-    2D Gaussian fitting using the Diffraction Lower-Bound Principle: finite-sized
-    biological blobs (e.g. small nuclei) detected by the puncta probe cannot inflate
-    a sharper, high-confidence edge PSF bound.
+    auto uses the median of fitted widths when only the edge probe succeeds.
+    legacy retains the v2.2 lower-percentile estimate for that case. Both
+    use the existing lower envelope in dual-probe fusion. strict accepts only
+    high-confidence, unclamped dual-probe agreement without strong anisotropy.
+    Other strict cases use fallback_sigma, clipped to the requested bounds.
+    Edge width quartiles describe fitted profiles, not confidence intervals.
     """
+    if fallback_policy not in ("auto", "legacy", "strict"):
+        raise ValueError("fallback_policy must be auto, legacy or strict")
+    if not isinstance(scale, (int, np.integer)) or scale < 1:
+        raise ValueError("scale must be a positive integer")
+    if len(sigma_bounds) != 2 or not all(math.isfinite(x) for x in sigma_bounds):
+        raise ValueError("sigma_bounds must contain two finite numbers")
+    s_lo, s_hi = map(float, sigma_bounds)
+    if not (0 < s_lo < s_hi):
+        raise ValueError("sigma_bounds must satisfy 0 < min < max")
+    if not math.isfinite(fallback_sigma) or fallback_sigma <= 0:
+        raise ValueError("fallback_sigma must be positive and finite")
+    if not math.isfinite(snr_min) or snr_min < 0:
+        raise ValueError("snr_min must be nonnegative and finite")
+    if not all(isinstance(i, (int, np.integer)) and i > 0 for i in (max_patches, patch_size)):
+        raise ValueError("max_patches and patch_size must be positive integers")
     snr_info = estimate_channel_snr(img, valid_mask=valid_mask)
     warnings: List[str] = []
-    s_lo, s_hi = float(sigma_bounds[0]), float(sigma_bounds[1])
+    fallback = round(float(np.clip(fallback_sigma, s_lo, s_hi)), 4)
+    policy = {
+        "fallback_policy": fallback_policy,
+        "fallback_sigma": float(fallback_sigma),
+        "fallback_sigma_bounded": fallback,
+    }
+    retry = "Use a matched calibration target or supply a measured PSF before quantitation."
 
-    sat_val = 255.0 if (img.dtype == np.uint8 or float(np.max(img)) <= 255.0) else 65535.0
-    if snr_info["snr_eff"] < snr_min or snr_info["dynamic_range"] < max(4.0, 0.015 * sat_val):
-        warnings.append(f"low_snr_fallback (snr={snr_info['snr_eff']:.1f} < {snr_min})")
+    # A uint16 container can hold a 10/12-bit acquisition or a dim channel.
+    # Use the container for clipping detection only, not for relative contrast.
+    sat_val = float(np.iinfo(img.dtype).max) if img.dtype.kind == "u" else math.inf
+    if snr_info["dynamic_range"] < 4.0:
+        early_method = "fallback_low_dynamic_range"
+        warnings.append(f"low_dynamic_range (range={snr_info['dynamic_range']:.3g} < 4 intensity units)")
+    elif snr_info["snr_eff"] < snr_min:
+        early_method = "fallback_low_snr"
+        warnings.append(f"low_snr_fallback (snr={snr_info['snr_eff']:.2f} < {snr_min})")
+    else:
+        early_method = None
+    if early_method is not None:
         return {
-            "sigma_applied": round(float(np.clip(fallback_sigma, s_lo, s_hi)), 4),
+            **policy,
+            "fallback_used": True,
+            "recommendation": retry,
+            "sigma_applied": fallback,
             "sigma_raw": None,
-            "method": "fallback_low_snr",
+            "method": early_method,
             "confidence": "low",
             "snr": snr_info,
             "puncta_probe": {"n_valid": 0, "sigma_meas": None},
@@ -619,36 +650,34 @@ def calibrate_channel_psf(
         else None
     )
 
-    aniso = 1.0
-    fusion_note = ""
+    # A lower envelope can select spuriously narrow fits when photon noise
+    # perturbs the edge slopes. Without independent puncta evidence, estimate
+    # a typical fitted edge instead. Intrinsic object widths may still bias it.
+    sig_e_median = (
+        math.sqrt(max(e_res["sigma_median"] ** 2 - var_corr_edge, 0.25 ** 2))
+        if e_res.get("sigma_median") is not None else None
+    )
+    # Retain the historical 0.16 px disagreement threshold. A good residual
+    # on a broad nucleus does not prove that it is a point emitter. Nor do
+    # sharp-looking tissue edges constitute a calibrated step target.
     if sig_p_corr is not None and sig_e_corr is not None:
-        # Diffraction Lower-Bound Principle:
-        # Physical structures have intrinsic width sigma_obj >= 0, so sigma_meas >= sigma_PSF.
-        if sig_p_corr > sig_e_corr + 0.16 and e_res["n_valid"] >= 20:
-            # Puncta are finite-sized biological blobs (small nuclei/granules), NOT sub-diffraction beads.
-            sig_raw = sig_e_corr
-            method = "esf_edge_primary"
-            confidence = "high"
-            aniso = e_res["anisotropy_ratio"] or 1.0
-            fusion_note = "puncta_rejected_as_finite_objects"
-        elif sig_e_corr > sig_p_corr + 0.16 and p_res["n_valid"] >= 10:
-            # True sub-diffraction puncta/beads are significantly sharper than biological tissue slopes.
-            sig_raw = 0.80 * sig_p_corr + 0.20 * sig_e_corr
-            method = "puncta_primary"
-            confidence = "high"
-            aniso = p_res["anisotropy_ratio"] or 1.0
-            fusion_note = "subdiffraction_puncta_tighter_bound"
+        wp = min(0.45, p_res["n_valid"] / float(p_res["n_valid"] + e_res["n_valid"]) + 0.15)
+        sig_raw = wp * sig_p_corr + (1.0 - wp) * sig_e_corr
+        aniso = e_res["anisotropy_ratio"] if e_res["n_valid"] >= p_res["n_valid"] else p_res["anisotropy_ratio"]
+        if abs(sig_p_corr - sig_e_corr) > 0.16:
+            method, confidence = "fallback_probe_disagreement", "low"
+            warnings.append(
+                f"probe_disagreement (puncta={sig_p_corr:.3f}, edge={sig_e_corr:.3f} px); "
+                "using configured fallback"
+            )
         else:
-            # Both probes agree closely -> evidence-weighted fusion
-            wp = min(0.45, p_res["n_valid"] / float(p_res["n_valid"] + e_res["n_valid"] + 1e-6) + 0.15)
-            sig_raw = wp * sig_p_corr + (1.0 - wp) * sig_e_corr
             method = "dual_probe"
             confidence = "high" if (p_res["n_valid"] >= 10 and e_res["n_valid"] >= 25) else "medium"
-            aniso = e_res["anisotropy_ratio"] if e_res["n_valid"] >= p_res["n_valid"] else p_res["anisotropy_ratio"]
     elif sig_e_corr is not None:
-        sig_raw = sig_e_corr
-        method = "esf_edge"
-        confidence = "high" if e_res["n_valid"] >= 25 else "medium"
+        use_median = fallback_policy == "auto" and sig_e_median is not None
+        sig_raw = sig_e_median if use_median else sig_e_corr
+        method = "esf_edge_median" if use_median else "esf_edge"
+        confidence = "medium" if e_res["n_valid"] >= 25 else "low"
         aniso = e_res["anisotropy_ratio"] or 1.0
     elif sig_p_corr is not None:
         sig_raw = sig_p_corr
@@ -658,7 +687,10 @@ def calibrate_channel_psf(
     else:
         warnings.append("insufficient_sharp_features_fallback")
         return {
-            "sigma_applied": round(float(np.clip(fallback_sigma, s_lo, s_hi)), 4),
+            **policy,
+            "fallback_used": True,
+            "recommendation": retry,
+            "sigma_applied": fallback,
             "sigma_raw": None,
             "method": "fallback_insufficient_features",
             "confidence": "low",
@@ -669,16 +701,36 @@ def calibrate_channel_psf(
             "warnings": warnings,
         }
 
-    sig_applied = float(np.clip(sig_raw, s_lo, s_hi))
-    if sig_raw > s_hi + 0.03:
-        warnings.append(f"defocus_clamped (raw={sig_raw:.3f} > max={s_hi:.2f})")
-    elif sig_raw < s_lo - 0.03:
-        warnings.append(f"oversharp_clamped (raw={sig_raw:.3f} < min={s_lo:.2f})")
-
-    if aniso is not None and (aniso > 1.22 or aniso < 0.82):
+    anisotropic = aniso is not None and (aniso > 1.22 or aniso < 0.82)
+    if anisotropic:
         warnings.append(f"optical_anisotropy_detected (sx/sy={aniso:.2f})")
 
+    if method == "fallback_probe_disagreement":
+        sig_applied = fallback
+    elif fallback_policy == "strict" and (
+        method != "dual_probe" or confidence != "high" or anisotropic
+        or not s_lo <= sig_raw <= s_hi
+    ):
+        warnings.append(
+            f"strict_rejected (method={method}, confidence={confidence}, "
+            f"anisotropic={anisotropic}, in_bounds={s_lo <= sig_raw <= s_hi})"
+        )
+        method, confidence = "fallback_strict", "low"
+        sig_applied = fallback
+    else:
+        sig_applied = float(np.clip(sig_raw, s_lo, s_hi))
+        if sig_raw != sig_applied:
+            confidence = "low"
+            warnings.append(f"sigma_clamped (raw={sig_raw:.3f}, applied={sig_applied:.3f})")
+
     out = {
+        **policy,
+        "fallback_used": method.startswith("fallback_"),
+        "recommendation": (
+            retry if confidence == "low" or anisotropic else
+            "Check against a calibration target. Tissue features can broaden the apparent PSF."
+        ),
+        "sigma_edge_median_corr": round(float(sig_e_median), 4) if sig_e_median is not None else None,
         "sigma_applied": round(sig_applied, 4),
         "sigma_raw": round(float(sig_raw), 4),
         "sigma_puncta_corr": round(float(sig_p_corr), 4) if sig_p_corr is not None else None,
@@ -691,8 +743,8 @@ def calibrate_channel_psf(
         "anisotropy_ratio": round(float(aniso), 3) if aniso is not None else 1.0,
         "warnings": warnings,
     }
-    if fusion_note:
-        out["fusion_note"] = fusion_note
+    if method == "fallback_probe_disagreement":
+        out["fusion_note"] = "raw_weighted_estimate_rejected"
     return out
 
 
@@ -704,6 +756,7 @@ def calibrate_slide_psf(
     fallback_sigma: float = 0.76,
     snr_min: float = 8.0,
     spatial_grid: int = 1,
+    fallback_policy: str = "auto",
 ) -> Tuple[List[float], Dict]:
     """
     Calibrate optical PSF sigmas across all fluorescence channels in a slide.
@@ -711,8 +764,18 @@ def calibrate_slide_psf(
     When `spatial_grid > 1` (e.g., 2 or 3), also computes a spatially varying
     (spatial_grid x spatial_grid) sigma map per channel to detect field curvature
     or regional defocus, stored under `report["spatial_sigma_grids_np"]`.
+    The policy applies both globally and per region. Rejected regional fits
+    inherit the global applied width for that channel.
     """
     C = len(channels)
+    if not C or any(img.shape != channels[0].shape for img in channels):
+        raise ValueError("Supply one or more equally sized channels")
+    if not isinstance(spatial_grid, (int, np.integer)) or spatial_grid < 1:
+        raise ValueError("spatial_grid must be a positive integer")
+    if spatial_grid > min(channels[0].shape):
+        raise ValueError("spatial_grid cannot exceed image dimensions")
+    if ch_names is not None and (len(ch_names) != C or len(set(ch_names)) != C):
+        raise ValueError("Supply one unique name per channel")
     if ch_names is None:
         ch_names = [f"Channel_{i}" for i in range(C)]
 
@@ -727,6 +790,7 @@ def calibrate_slide_psf(
             sigma_bounds=sigma_bounds,
             fallback_sigma=fallback_sigma,
             snr_min=snr_min,
+            fallback_policy=fallback_policy,
         )
         sig_global = float(diag["sigma_applied"])
         sigmas_out.append(sig_global)
@@ -736,6 +800,7 @@ def calibrate_slide_psf(
             g = int(spatial_grid)
             grid_arr = np.full((g, g), sig_global, dtype=np.float32)
             valid_cells = []
+            methods = [["fallback_small_region" for _ in range(g)] for _ in range(g)]
             for r in range(g):
                 y0 = r * (H // g)
                 y1 = H if r == g - 1 else (r + 1) * (H // g)
@@ -751,7 +816,9 @@ def calibrate_slide_psf(
                             fallback_sigma=sig_global,
                             snr_min=snr_min,
                             max_patches=2,
+                            fallback_policy=fallback_policy,
                         )
+                        methods[r][c] = sd["method"]
                         if not sd["method"].startswith("fallback"):
                             grid_arr[r, c] = float(sd["sigma_applied"])
                             valid_cells.append(float(sd["sigma_applied"]))
@@ -761,12 +828,16 @@ def calibrate_slide_psf(
                 "values": [[round(float(v), 4) for v in row] for row in grid_arr],
                 "range_px": round(float(np.max(grid_arr) - np.min(grid_arr)), 4),
                 "n_calibrated_cells": len(valid_cells),
+                "methods": methods,
             }
 
         per_ch_diag[ch_names[ci]] = diag
 
     report = {
-        "schema": "TrueSlide-AutoPSF-v2.1",
+        "schema": "TrueSlide-AutoPSF-v2.3",
+        "fallback_policy": fallback_policy,
+        "fallback_sigma": float(fallback_sigma),
+        "n_fallback_channels": sum(d["fallback_used"] for d in per_ch_diag.values()),
         "scale": int(scale),
         "sigma_bounds": list(sigma_bounds),
         "snr_min": float(snr_min),

@@ -6,6 +6,7 @@ and Soft-Shoulder High-Dynamic-Range Composite Renderer.
 import hashlib
 import math
 import os
+import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
@@ -42,28 +43,72 @@ def rgba_to_ome_int32(r: int, g: int, b: int, a: int = 255) -> int:
     return v - (1 << 32) if v >= (1 << 31) else v
 
 
-def read_ome_channels(path: str, ch_indices: Optional[Sequence[int]] = None) -> Tuple[List[np.ndarray], List[str]]:
-    """Read fluorescence channels cleanly as contiguous native arrays from BigTIFF / OME-TIFF."""
-    with tifffile.TiffFile(path) as tf:
-        s0 = tf.series[0]
-        arr = s0.asarray()
-        if arr.ndim == 2:
-            arr = arr[None, ...]
-        C = arr.shape[0]
-        indices = list(range(C)) if ch_indices is None else list(ch_indices)
-        pages = [np.ascontiguousarray(arr[i]) for i in indices]
-        names = [f"Channel_{i}" for i in indices]
-        if tf.ome_metadata:
-            import xml.etree.ElementTree as ET
+def _describe(tf, ch_indices=None):
+    series = tf.series[0]
+    dims = [(key, n) for key, n in zip(series.axes, series.shape) if n != 1 or key in "YX"]
+    axes = "".join(key for key, _ in dims)
+    if axes not in ("YX", "CYX", "YXC", "YXS", "SYX"):
+        raise ValueError(f"Unsupported TIFF axes {series.axes!r} with shape {series.shape}. "
+                         "Select one Z/T plane and label channels as CYX before reading.")
+    shape = tuple(n for _, n in dims)
+    channel_axis = next((i for i, key in enumerate(axes) if key in "CS"), None)
+    count = shape[channel_axis] if channel_axis is not None else 1
+    indices = list(range(count)) if ch_indices is None else list(ch_indices)
+    if not indices or any(not isinstance(i, (int, np.integer)) or i < 0 or i >= count for i in indices):
+        raise ValueError(f"Select nonnegative TIFF channel indices below {count}, got {indices!r}")
+    labels = [f"Channel_{i}" for i in range(count)]
+    if count in (3, 4) and series.pages[0].photometric == tifffile.PHOTOMETRIC.RGB:
+        labels = ["Red", "Green", "Blue", "Alpha"][:count]
+    if tf.ome_metadata:
+        # Do not assign names from subsequent scenes, or apply a single RGB
+        # image name to just the red component.
+        root = ET.fromstring(tf.ome_metadata)
+        nodes = root.findall("./{*}Image/{*}Pixels")
+        names = nodes[0].findall("./{*}Channel") if nodes else []
+        if len(names) == count:
+            labels = [node.get("Name") or labels[i] for i, node in enumerate(names)]
+    return axes, shape, channel_axis, count, indices, labels
 
-            try:
-                root = ET.fromstring(tf.ome_metadata)
-                found = [el.attrib.get("Name", "") for el in root.iter() if el.tag.endswith("Channel")]
-                if len(found) >= max(indices) + 1:
-                    names = [found[i] or f"Channel_{i}" for i in indices]
-            except Exception:
-                pass
-    return pages, names
+
+def read_ome_channels(path: str, ch_indices: Optional[Sequence[int]] = None) -> Tuple[List[np.ndarray], List[str]]:
+    """Return level-zero YX planes from the first series, in the requested order.
+
+    Read RGB samples in TIFF order (R, G, B), never one channel per row.
+    A Z/T stack or unlabeled pages require explicit conversion to CYX first.
+    """
+    with tifffile.TiffFile(path) as tf:
+        series = tf.series[0]
+        axes, shape, channel_axis, count, indices, labels = _describe(tf, ch_indices)
+        # CYX fluorescence stacks commonly contain one compressed page per channel.
+        # Fetch requested pages only, including for pyramids (never the SubIFDs).
+        if axes == "CYX" and len(series.pages) == count and all(
+            series.pages[i] is not None and series.pages[i].shape == shape[1:] for i in indices
+        ):
+            pages = [np.ascontiguousarray(series.pages[i].asarray()) for i in indices]
+        else:
+            data = series.asarray().reshape(shape)
+            cyx = data[None] if channel_axis is None else np.moveaxis(data, channel_axis, 0)
+            pages = [np.ascontiguousarray(cyx[i]) for i in indices]
+
+        return pages, [labels[i] for i in indices]
+
+
+def _iter_planes(channels, level):
+    """Resize one channel at a time, preserving the recursive area filter."""
+    for img in channels:
+        for _ in range(level):
+            h, w = img.shape
+            img = cv2.resize(img, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        yield img
+
+
+def _iter_tiles(planes, tile_size):
+    # tifffile automatically zero-pads partial border tiles.
+    for plane in planes:
+        h, w = plane.shape
+        for y in range(0, h, tile_size):
+            for x in range(0, w, tile_size):
+                yield plane[y:y+tile_size, x:x+tile_size]
 
 
 def write_pyramidal_ome_tiff(
@@ -81,8 +126,20 @@ def write_pyramidal_ome_tiff(
     Fiji/Bio-Formats, and Napari.
     """
     C = len(channels)
+    if C == 0 or len(ch_names) != C or (ch_colors is not None and len(ch_colors) != C):
+        raise ValueError("Provide matching channels, names and optional colors")
+    if not math.isfinite(phys_um_px) or phys_um_px <= 0:
+        raise ValueError("Physical pixel size must be finite and positive")
+    if tile_size <= 0 or tile_size % 16:
+        raise ValueError("TIFF tile size must be a positive multiple of 16")
+    if channels[0].ndim != 2 or not channels[0].size:
+        raise ValueError("Each channel must be a nonempty YX plane")
     dtype = channels[0].dtype
     H, W = channels[0].shape
+    if dtype not in (np.uint8, np.uint16) or any(
+        p.shape != (H, W) or p.dtype != dtype for p in channels
+    ):
+        raise ValueError("OME channels must share a shape and one uint8 or uint16 dtype")
     max_levels = max(1, int(math.floor(math.log2(max(min(H, W) / 64.0, 1.0)))) + 1)
     n_levels = max(1, min(n_pyr_levels, max_levels))
     subifds = max(0, n_levels - 1)
@@ -100,36 +157,36 @@ def write_pyramidal_ome_tiff(
         "PhysicalSizeY": float(phys_um_px),
         "PhysicalSizeYUnit": "µm",
         "Channel": {"Name": list(ch_names), "Color": [int(c) for c in ch_colors]},
-        "Creator": "TrueSlide v2.1 (RND-PhyRestore, Zero-Hallucination Physical Restoration)",
+        "Creator": "TrueSlide v2.3",
     }
 
-    stack_l0 = np.stack(channels, axis=0)
+    # Write tiles/planes as iterators instead of duplicating the entire C*H*W stack.
     with tifffile.TiffWriter(out_path, bigtiff=True, ome=True) as tw:
-        opts = dict(
-            photometric="minisblack",
-            tile=(tile_size, tile_size) if min(H, W) >= tile_size else None,
-            compression="zlib",
-            compressionargs={"level": 6},
-        )
-        tw.write(stack_l0, subifds=subifds, metadata=metadata, **opts)
-        prev = stack_l0
-        for _ in range(1, n_levels):
-            nh, nw = max(1, prev.shape[1] // 2), max(1, prev.shape[2] // 2)
-            curr = np.empty((C, nh, nw), dtype=dtype)
-            for ci in range(C):
-                curr[ci] = cv2.resize(prev[ci], (nw, nh), interpolation=cv2.INTER_AREA)
-            tw.write(curr, subfiletype=1, **opts)
-            prev = curr
+        for level in range(n_levels):
+            h, w = H >> level, W >> level
+            planes = _iter_planes(channels, level)
+            tiled = min(h, w) >= tile_size
+            tw.write(
+                _iter_tiles(planes, tile_size) if tiled else planes,
+                shape=(C, h, w), dtype=dtype, photometric="minisblack",
+                tile=(tile_size, tile_size) if tiled else None,
+                compression="zlib", compressionargs={"level": 6},
+                subifds=subifds if level == 0 else None,
+                subfiletype=1 if level else None,
+                metadata=metadata if level == 0 else None,
+            )
 
     with tifffile.TiffFile(out_path) as tf:
         s0 = tf.series[0]
-        assert tf.is_ome, "OME-XML header missing after write"
-        assert len(s0.levels) == n_levels, f"Expected {n_levels} pyramid levels, got {len(s0.levels)}"
+        if not tf.is_ome or len(s0.levels) != n_levels:
+            raise OSError(f"Expected OME metadata and {n_levels} pyramid levels, got {len(s0.levels)}")
+        if s0.dtype != dtype or not (s0.shape == (C, H, W) or (C == 1 and s0.shape == (H, W))):
+            raise OSError(f"Unexpected level-zero shape/dtype {s0.shape} / {s0.dtype}")
         return {
-            "path": out_path,
+            "path": os.fspath(out_path),
             "size_bytes": os.path.getsize(out_path),
             "size_mb": round(os.path.getsize(out_path) / 1048576.0, 2),
-            "shape_cyx": list(s0.shape),
+            "shape_cyx": [C, H, W],
             "dtype": str(s0.dtype),
             "n_pyramid_levels": len(s0.levels),
             "physical_um_px": round(float(phys_um_px), 6),

@@ -15,6 +15,29 @@ import pywt
 from scipy.ndimage import binary_erosion, gaussian_filter
 
 
+def _check_image(image: np.ndarray, name: str) -> None:
+    if (not isinstance(image, np.ndarray) or image.ndim != 2 or not image.size
+            or image.dtype.kind not in "uif"):
+        raise ValueError(f"{name} must be a nonempty numeric 2D image")
+    lo, hi = float(image.min()), float(image.max())
+    if not math.isfinite(lo) or not math.isfinite(hi) or lo < 0 or hi > np.finfo(np.float32).max:
+        raise ValueError(f"{name} requires finite, nonnegative intensities in float32 range")
+
+
+def _mask(mask: np.ndarray, shape: Tuple[int, int]) -> np.ndarray:
+    if not isinstance(mask, np.ndarray) or mask.shape != shape or mask.dtype.kind not in "buif":
+        raise ValueError("Mask must match the image shape")
+    if mask.dtype.kind == "f" and not np.isfinite(mask).all():
+        raise ValueError("Mask values must be finite")
+    return mask.astype(bool, copy=False)
+
+
+def _upper_limit(image: np.ndarray) -> float:
+    # A dim channel may gain intensity during correction. Its peak does not
+    # determine the detector range. Floating-point input has no known bit depth.
+    return float(np.iinfo(image.dtype).max if image.dtype.kind in "iu" else np.finfo(np.float32).max)
+
+
 def detect_scanner_tile_geometry(
     valid_mask: np.ndarray,
     shading_proxy: np.ndarray,
@@ -22,8 +45,23 @@ def detect_scanner_tile_geometry(
     min_tile_px: float = 600.0,
     max_tile_px: float = 2800.0,
 ) -> Tuple[float, float, float]:
-    """Detect scanner frame rotation angle (deg) and periodic tile pitch (tile_w, tile_h)."""
+    """Estimate grid angle and pitches, raising ValueError for unsupported profiles.
+
+    The top edge of the valid scan defines the angle. An observed spectral
+    peak is a candidate pitch and does not establish an instrumental cause.
+    """
+    _check_image(shading_proxy, "shading_proxy")
+    valid_mask = _mask(valid_mask, shading_proxy.shape)
+    tissue_mask = _mask(tissue_mask, shading_proxy.shape)
+    if not (math.isfinite(min_tile_px) and math.isfinite(max_tile_px) and 2 <= min_tile_px < max_tile_px):
+        raise ValueError("Require finite pitches with 2 <= min_tile_px < max_tile_px")
+    if not valid_mask.any():
+        raise ValueError("No valid pixels to estimate scanner geometry")
+    if shading_proxy.min() == shading_proxy.max():
+        raise ValueError("No shading contrast to estimate scanner geometry")
     H, W = valid_mask.shape
+    if min(H, W) < 2 * min_tile_px:
+        raise ValueError("Pitch estimation needs at least two complete periods per axis")
     x_start, x_end = int(W * 0.2), int(W * 0.85)
     step = max(20, (x_end - x_start) // 50)
     top_ys = [(xp, int(np.where(valid_mask[:, xp])[0][0])) for xp in range(x_start, x_end, step) if np.any(valid_mask[:, xp])]
@@ -33,7 +71,7 @@ def detect_scanner_tile_geometry(
     else:
         angle_deg = 0.0
 
-    ds = 4
+    ds = max(1, min(4, int(min_tile_px / 4)))
     s4 = cv2.resize(shading_proxy.astype(np.float32), (W // ds, H // ds), interpolation=cv2.INTER_AREA)
     v4 = cv2.resize(valid_mask.astype(np.float32), (W // ds, H // ds), interpolation=cv2.INTER_NEAREST) > 0.5
     t4 = cv2.resize(tissue_mask.astype(np.float32), (W // ds, H // ds), interpolation=cv2.INTER_NEAREST) > 0.5
@@ -43,27 +81,35 @@ def detect_scanner_tile_geometry(
     rot_t = cv2.warpAffine(t4.astype(np.float32), M4, (s4.shape[1], s4.shape[0]), flags=cv2.INTER_NEAREST) > 0.5
 
     bg4 = rot_v & (~rot_t)
+    if not bg4.any():
+        raise ValueError("No background pixels to estimate scanner geometry")
     ys_b, xs_b = np.where(rot_v)
-    y0b, y1b = int(np.percentile(ys_b, 5)), int(np.percentile(ys_b, 95))
-    x0b, x1b = int(np.percentile(xs_b, 5)), int(np.percentile(xs_b, 95))
-    px_prof = np.nanmedian(np.where(bg4[y0b:y1b, x0b:x1b], rot_p[y0b:y1b, x0b:x1b], np.nan), axis=0)
-    py_prof = np.nanmedian(np.where(bg4[y0b:y1b, x0b:x1b], rot_p[y0b:y1b, x0b:x1b], np.nan), axis=1)
+    y0b, y1b = np.percentile(ys_b, [5, 95]).astype(int)
+    x0b, x1b = np.percentile(xs_b, [5, 95]).astype(int)
+    region = np.s_[y0b:y1b + 1, x0b:x1b + 1]
+    background = np.ma.array(rot_p[region], mask=~bg4[region])
 
-    def _dom_period(vec: np.ndarray, step_px: float) -> float:
+    def _dom_period(axis: int, step_px: float) -> float:
+        vec = np.ma.median(background, axis=axis).filled(np.nan)
         idx = np.arange(len(vec))
         good = np.isfinite(vec)
         if good.sum() < 16:
-            return 1024.0
+            raise ValueError("Too little background along one scanner axis")
         vf = np.interp(idx, idx[good], vec[good])
         v0 = vf - np.polyval(np.polyfit(idx, vf, 2), idx)
-        sp = np.abs(np.fft.rfft(v0))
-        fr = np.fft.rfftfreq(len(v0)) / step_px
-        mk = (fr >= 1.0 / max_tile_px) & (fr <= 1.0 / min_tile_px)
+        if v0.std() <= np.finfo(np.float32).eps * max(1.0, abs(vf).max()):
+            raise ValueError("No periodic contrast along one scanner axis")
+        # Windowing limits spectral leakage. Padding samples the peak more
+        # finely without implying higher physical resolution.
+        n_fft = 16 * len(v0)
+        sp = np.abs(np.fft.rfft(v0 * np.hanning(len(v0)), n=n_fft))
+        fr = np.fft.rfftfreq(n_fft, d=step_px)
+        mk = (fr >= max(1.0 / max_tile_px, 2.0 / (len(v0) * step_px))) & (fr <= 1.0 / min_tile_px)
         if not np.any(mk):
-            return 1024.0
+            raise ValueError("No resolvable scanner periods inside requested range")
         return float(1.0 / fr[mk][np.argmax(sp[mk])])
 
-    return angle_deg, _dom_period(px_prof, float(ds)), _dom_period(py_prof, float(ds))
+    return angle_deg, _dom_period(0, W / s4.shape[1]), _dom_period(1, H / s4.shape[0])
 
 
 def flatfield_correct_channel(
@@ -76,13 +122,26 @@ def flatfield_correct_channel(
 ) -> Tuple[np.ndarray, Dict]:
     """
     BaSiC-inspired full-resolution periodic tile shading & macro background removal.
-    Strictly preserves cellular foreground peaks above background.
+    Pixels excluded by border erosion retain their input intensity. A skipped
+    correction returns a float32 copy and no estimate of shading reduction.
     """
+    _check_image(img, "img")
+    valid_mask = _mask(valid_mask, img.shape)
+    if not math.isfinite(angle_deg) or not all(math.isfinite(v) and v >= 2 for v in (tile_w, tile_h)):
+        raise ValueError("Require a finite rotation angle and tile pitches of at least two pixels")
+    if not isinstance(border_erode_px, (int, np.integer)) or border_erode_px < 0:
+        raise ValueError("border_erode_px must be a nonnegative integer")
+
+    def _skip(status: str, n_tiles: int = 0) -> Tuple[np.ndarray, Dict]:
+        return img.astype(np.float32), {"status": status, "n_tiles": n_tiles, "reduction_pct": None}
+
     H, W = img.shape
-    max_val = 255.0 if (img.dtype == np.uint8 or float(np.max(img)) <= 255.0) else 65535.0
+    max_val = _upper_limit(img)
     val_clean = binary_erosion(valid_mask, iterations=border_erode_px) if border_erode_px > 0 else valid_mask.copy()
 
-    scale = 2 if min(H, W) >= 1024 else 1
+    if not val_clean.any():
+        return _skip("no_valid_interior")
+    scale = 2 if min(H, W) >= 1024 and min(tile_w, tile_h) >= 4 else 1
     img_s = cv2.resize(img.astype(np.float32), (W // scale, H // scale), interpolation=cv2.INTER_AREA)
     val_s = cv2.resize(val_clean.astype(np.float32), (W // scale, H // scale), interpolation=cv2.INTER_NEAREST) > 0.5
     Hs, Ws = img_s.shape
@@ -92,15 +151,17 @@ def flatfield_correct_channel(
     rot_img = cv2.warpAffine(img_s, M, (Ws, Hs), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     rot_val = cv2.warpAffine(val_s.astype(np.float32), M, (Ws, Hs), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0) > 0.5
 
-    tw = max(32, int(round(tile_w / scale)))
-    th = max(32, int(round(tile_h / scale)))
+    tw = int(round(tile_w / scale))
+    th = int(round(tile_h / scale))
     valid_vals = rot_img[rot_val]
-    clip_hi = float(np.percentile(valid_vals, 82)) if len(valid_vals) > 0 else max_val
+    if not valid_vals.size:
+        return _skip("no_valid_interior")
+    if valid_vals.min() == valid_vals.max():
+        return _skip("constant_input")
+    clip_hi = float(np.percentile(valid_vals, 82))
     bg_proxy = np.where(rot_val, np.minimum(rot_img, clip_hi), np.nan)
 
     ys_v, xs_v = np.where(rot_val)
-    if len(ys_v) == 0:
-        return img.astype(np.float32), {"n_tiles": 0, "reduction_pct": 0.0}
     y0_b, y1_b = int(ys_v.min()) + 4, int(ys_v.max()) - 4
     x0_b, x1_b = int(xs_v.min()) + 4, int(xs_v.max()) - 4
     tiles = []
@@ -111,11 +172,11 @@ def flatfield_correct_channel(
                 tiles.append(blk)
 
     if len(tiles) < 4:
-        return img.astype(np.float32), {"n_tiles": len(tiles), "reduction_pct": 0.0}
+        return _skip("insufficient_tiles", len(tiles))
 
-    tile_med = np.nanmedian(np.stack(tiles, axis=0), axis=0)
-    tile_med = np.where(np.isfinite(tile_med), tile_med, float(np.nanmedian(tile_med)))
-    tile_smooth = gaussian_filter(tile_med, sigma=min(10.0, max(2.0, min(tw, th) / 25.0)))
+    tile_med = np.ma.median(np.ma.masked_invalid(np.stack(tiles, axis=0)), axis=0)
+    tile_med = tile_med.filled(float(np.ma.median(tile_med)))
+    tile_smooth = gaussian_filter(tile_med, sigma=min(10.0, max(0.5, min(tw, th) / 25.0)), mode="wrap")
     med_tile = float(np.median(tile_smooth))
 
     shading_rot = np.full((Hs, Ws), med_tile, dtype=np.float32)
@@ -139,12 +200,13 @@ def flatfield_correct_channel(
     b_after = float(np.std(gaussian_filter(np.where(val_s, np.minimum(corr_s, clip_hi), med_r), sigma=sig_eval)[val_s]))
 
     bg_full = cv2.resize(bg_field_s, (W, H), interpolation=cv2.INTER_LINEAR)
-    out = np.where(val_clean, np.clip(img.astype(np.float32) - bg_full, 0.0, max_val), 0.0).astype(np.float32)
+    out = np.where(val_clean, np.clip(img.astype(np.float32) - bg_full, 0.0, max_val), img).astype(np.float32)
     stats = {
+        "status": "corrected",
         "n_tiles": len(tiles),
         "bg_grid_std_before": round(b_before, 4),
         "bg_grid_std_after": round(b_after, 4),
-        "reduction_pct": round((1.0 - b_after / max(b_before, 1e-6)) * 100.0, 1),
+        "reduction_pct": round((1.0 - b_after / b_before) * 100.0, 1) if b_before > 1e-6 else None,
     }
     return out, stats
 
@@ -157,11 +219,22 @@ def anscombe_wavelet_denoise(
     strength: float = 1.0,
 ) -> np.ndarray:
     """
-    Zero-hallucination Variance-Stabilizing Anscombe Transform + Symlet BayesShrink.
+    Variance-stabilizing Anscombe Transform + Symlet BayesShrink.
     Stabilizes Poisson photon shot noise before analytic wavelet thresholding.
     """
-    x = np.maximum(img_f32.astype(np.float32), 0.0)
-    max_val = 255.0 if float(np.max(x)) <= 255.0 else 65535.0
+    _check_image(img_f32, "img_f32")
+    if not isinstance(level, (int, np.integer)) or level < 1:
+        raise ValueError("level must be a positive integer")
+    if not math.isfinite(strength) or strength < 0:
+        raise ValueError("strength must be finite and nonnegative")
+    x = img_f32.astype(np.float32)
+    max_val = _upper_limit(img_f32)
+    if valid_mask is not None:
+        valid_mask = _mask(valid_mask, x.shape)
+        x[~valid_mask] = 0.0
+    level = min(level, pywt.dwtn_max_level(x.shape, wavelet))
+    if not strength or not level or x.max() == x.min():
+        return x
     z = 2.0 * np.sqrt(x + 3.0 / 8.0)
     if valid_mask is not None and valid_mask.any():
         med = float(np.median(z[valid_mask]))
@@ -174,6 +247,8 @@ def anscombe_wavelet_denoise(
     cD1 = coeffs[-1][2]
     sigma = float(np.median(np.abs(cD1 - np.median(cD1))) / 0.6745) * strength
 
+    if sigma == 0:
+        return x
     new_coeffs = [cA]
     for cH, cV, cD in coeffs[1:]:
         sub_out = []
@@ -181,7 +256,7 @@ def anscombe_wavelet_denoise(
             var_y = float(np.mean(sub * sub))
             sig_x = math.sqrt(max(var_y - sigma * sigma, 0.0))
             thr = (sigma * sigma / sig_x) if sig_x > 1e-6 else float(np.max(np.abs(sub)))
-            sub_out.append(pywt.threshold(sub, value=thr, mode="soft"))
+            sub_out.append(pywt.threshold(sub, value=thr, mode="soft") if thr > 0 else sub)
         new_coeffs.append(tuple(sub_out))
 
     z_den = pywt.waverec2(new_coeffs, wavelet=wavelet, mode="symmetric")[: x.shape[0], : x.shape[1]]
@@ -202,6 +277,12 @@ def lower_envelope_af_unmix(
     Conservative physical lower-envelope autofluorescence subtraction (for visualization
     and crosstalk inspection; keep quantitative archives unsubtracted by default).
     """
+    _check_image(signal_ch, "signal_ch")
+    _check_image(af_ch, "af_ch")
+    if signal_ch.shape != af_ch.shape:
+        raise ValueError("Signal and autofluorescence images must have matching shapes")
+    if not 0 <= safety_factor <= 1 or not 0 <= bg_percentile <= 100:
+        raise ValueError("Require safety_factor in [0,1] and bg_percentile in [0,100]")
     s = signal_ch.astype(np.float32)
     af = af_ch.astype(np.float32)
     af_base = float(np.percentile(af, bg_percentile))
@@ -210,14 +291,15 @@ def lower_envelope_af_unmix(
     if hi_mask.sum() > 100:
         ratio = s[hi_mask] / np.maximum(af_ex[hi_mask], 1.0)
         alpha_est = float(np.percentile(ratio, 10))
-        corr_r = float(np.corrcoef(s.ravel(), af.ravel())[0, 1])
     else:
-        alpha_est = 0.0
-        corr_r = 0.0
-    alpha_use = min(alpha_est, 1.0) * safety_factor
+        alpha_est = None
+    corr_r = (float(np.corrcoef(s.ravel(), af.ravel())[0, 1])
+              if s.max() > s.min() and af.max() > af.min() else None)
+    alpha_use = min(alpha_est, 1.0) * safety_factor if alpha_est is not None else 0.0
     unmixed = np.maximum(s - alpha_use * af_ex, 0.0).astype(np.float32)
     return unmixed, {
-        "signal_af_pearson_r": round(corr_r, 4),
-        "alpha_lower_envelope_p10": round(alpha_est, 4),
+        "n_high_af_pixels": int(hi_mask.sum()),
+        "signal_af_pearson_r": round(corr_r, 4) if corr_r is not None else None,
+        "alpha_lower_envelope_p10": round(alpha_est, 4) if alpha_est is not None else None,
         "alpha_applied": round(alpha_use, 4),
     }

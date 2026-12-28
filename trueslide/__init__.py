@@ -1,10 +1,13 @@
 """
-TrueSlide: Physics-Grounded Zero-Hallucination Restoration, DAPI Merge &
+TrueSlide: Physics-Constrained Restoration, DAPI Merge &
 Spatial Analysis Engine for Multiplex Immunofluorescence (mIF) Whole-Slide Imaging.
 """
 
-__version__ = "2.1.0"
+__version__ = "2.3.0"
 
+from .inspection import inspect_slide
+from .nuclei import segment_nuclei_px
+from .photometry import photometric_resize
 from .rnd_restore import (
     make_gaussian_psf,
     psf_to_otf,
@@ -13,6 +16,7 @@ from .rnd_restore import (
     gpu_aniso_coherence,
     restore_tile_rnd,
     restore_slide_rnd,
+    close_restoration_maps,
 )
 from .psf_calib import (
     estimate_channel_snr,
@@ -34,6 +38,8 @@ from .preprocessing import (
     lower_envelope_af_unmix,
 )
 from .registration import (
+    align_rounds,
+    prepare_dapi_preview,
     estimate_global_rigid_dapi,
     fit_dapi_smooth_tps_field,
     apply_coarse_tps_warp,
@@ -62,6 +68,10 @@ __all__ = [
     "gpu_aniso_coherence",
     "restore_tile_rnd",
     "restore_slide_rnd",
+    "close_restoration_maps",
+    "inspect_slide",
+    "segment_nuclei_px",
+    "photometric_resize",
     "estimate_channel_snr",
     "calibrate_channel_psf",
     "calibrate_slide_psf",
@@ -75,6 +85,8 @@ __all__ = [
     "flatfield_correct_channel",
     "anscombe_wavelet_denoise",
     "lower_envelope_af_unmix",
+    "align_rounds",
+    "prepare_dapi_preview",
     "estimate_global_rigid_dapi",
     "fit_dapi_smooth_tps_field",
     "apply_coarse_tps_warp",

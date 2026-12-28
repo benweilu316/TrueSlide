@@ -1,23 +1,23 @@
-"""
-Core RND-PhyRestore v2.0 Engine (Range-Nullspace Physics Decomposition).
+"""Joint multi-channel RND restoration with regularized data consistency.
 
-Mathematical formulation:
-    X* = A^+(Y_LR) + (I - A^+ A) Z_silky
-       = Z_silky + A^T (A A^T + lam_rn I)^{-1} (Y_LR - A(Z_silky))
+For A = Gaussian blur followed by block averaging, we approximate
 
-Where:
-  - A(X) = BoxAvg_scale(PSF_HR * X) is the exact physical forward imaging operator.
-  - The Range Space component A^+(Y_LR) strictly locks downsampled photon totals to
-    measured microscope observations (zero generative hallucination, lower SQUIRREL RSE).
-  - The Null Space manifold Z_silky is refined jointly across all fluorescence channels
-    using GPU Non-Local Means self-similarity + Weickert Structure-Tensor Anisotropic
-    Coherence Diffusion (smooths ALONG curved membranes, preserves sharp contrast ACROSS
-    boundaries without hollowing solid nuclei).
+    X = clip(Z + A.T @ (A @ A.T + lambda I)^(-1) @ (Y - A @ Z), min=0).
+
+Z combines joint nonlocal means and structure-tensor diffusion. Regularization,
+a finite CG solve and clipping all permit residuals. Neither exact photon
+conservation nor recovery of unresolved structures is guaranteed.
 """
 
+import errno
 import math
+import os
+import shutil
+import tempfile
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -33,6 +33,8 @@ def get_device(device: Optional[str] = None) -> torch.device:
 
 def make_gaussian_psf(sigma: float, size: Optional[int] = None) -> np.ndarray:
     """Construct a normalized 2D isotropic Gaussian optical Point Spread Function."""
+    if not math.isfinite(sigma) or sigma <= 0:
+        raise ValueError("PSF sigma must be finite and positive")
     if size is None:
         size = max(7, int(math.ceil(sigma * 6.0)) | 1)
     ax = np.arange(size, dtype=np.float32) - size // 2
@@ -45,6 +47,8 @@ def psf_to_otf(psf_np: np.ndarray, shape_hw: Tuple[int, int], device: torch.devi
     """Convert spatial PSF kernel into zero-phase Optical Transfer Function (rfft2)."""
     H, W = shape_hw
     ph, pw = psf_np.shape
+    if ph > H or pw > W:
+        raise ValueError("PSF exceeds tile size; use a larger margin or a smaller sigma")
     pad = torch.zeros((H, W), dtype=torch.float32, device=device)
     pad[:ph, :pw] = torch.from_numpy(psf_np).to(device)
     pad = torch.roll(pad, shifts=(-(ph // 2), -(pw // 2)), dims=(0, 1))
@@ -74,9 +78,13 @@ def range_nullspace_project(
     cg_iters: int = 12,
 ) -> torch.Tensor:
     """
-    Exact LR-domain Conjugate-Gradient Range-Nullspace Projection:
+    Regularized LR-domain conjugate-gradient correction:
         X* = clip(Z_hr + A^T (A A^T + lam_rn I)^{-1} (Y_lr - A(Z_hr)), min=0)
     """
+    if not math.isfinite(lam_rn) or lam_rn < 0:
+        raise ValueError("lam_rn must be finite and nonnegative")
+    if not isinstance(cg_iters, (int, np.integer)) or cg_iters < 1:
+        raise ValueError("cg_iters must be a positive integer")
     res_lr = Y_lr - _forward_op(Z_hr, OTF, scale=scale)
     d = torch.zeros_like(res_lr)
     r = res_lr.clone()
@@ -178,6 +186,51 @@ def gpu_aniso_coherence(
     return X
 
 
+def _validate_inputs(
+    images: Sequence[np.ndarray], sigmas: Sequence[float], scale: int, n_outer: int,
+    lam_inner: float, lam_final: float, edge_boost: float,
+) -> None:
+    if not len(images) or len(images) != len(sigmas):
+        raise ValueError("Supply one PSF sigma per input channel and at least one channel")
+    if not isinstance(scale, (int, np.integer)) or scale not in (2, 4):
+        raise ValueError("scale must be 2 or 4")
+    if not isinstance(n_outer, (int, np.integer)) or n_outer < 0:
+        raise ValueError("n_outer must be a nonnegative integer")
+    if not all(math.isfinite(v) and v >= 0 for v in (lam_inner, lam_final, edge_boost)):
+        raise ValueError("Regularization and edge boost must be finite and nonnegative")
+    if not all(math.isfinite(v) and v > 0 for v in sigmas):
+        raise ValueError("PSF sigmas must be finite and positive")
+    for img in images:
+        if not isinstance(img, np.ndarray) or img.ndim != 2 or not img.size:
+            raise ValueError("Each channel must be a nonempty 2D array")
+        if img.shape != images[0].shape or img.dtype != images[0].dtype:
+            raise ValueError("Input channels must share one shape and dtype")
+        if img.dtype not in (np.uint8, np.uint16, np.float32, np.float64):
+            raise ValueError("Supported input dtypes: uint8, uint16, float32, float64")
+
+
+def _channel_maximum(img: np.ndarray) -> float:
+    value = float(np.max(img))
+    if img.dtype.kind == "f" and (not math.isfinite(value) or value > np.finfo(np.float32).max
+                                  or float(np.min(img)) < 0):
+        raise ValueError("Float input must have finite nonnegative values in float32 range")
+    return max(value, 1.0)
+
+
+def _tile_with_margin(
+    img: np.ndarray, y0: int, y1: int, x0: int, x1: int, margin: int,
+) -> np.ndarray:
+    """Read only the local halo. Reflect at the image boundary, not the tile seam."""
+    h, w = img.shape
+    ya, yb = y0 - margin, y1 + margin
+    xa, xb = x0 - margin, x1 + margin
+    crop = img[max(0, ya):min(h, yb), max(0, xa):min(w, xb)]
+    if ya >= 0 and xa >= 0 and yb <= h and xb <= w:
+        return crop
+    pad = ((max(0, -ya), max(0, yb - h)), (max(0, -xa), max(0, xb - w)))
+    return np.pad(crop, pad, mode="reflect")
+
+
 @torch.no_grad()
 def restore_tile_rnd(
     tiles_lr: Sequence[np.ndarray],
@@ -196,17 +249,25 @@ def restore_tile_rnd(
     device: Optional[str] = None,
     otf_cache: Optional[Dict] = None,
 ) -> List[np.ndarray]:
-    """Run joint multi-channel RND-PhyRestore v2.0 on one multi-channel tile stack."""
+    """Restore a tile. The optional cache is dedicated to one most recent OTF stack."""
+    _validate_inputs(tiles_lr, psf_sigmas, scale, n_outer, lam_rn_inner, lam_rn_final, edge_boost)
+    if clip_max is not None and (not math.isfinite(clip_max) or clip_max <= 0):
+        raise ValueError("clip_max must be finite and positive")
     dev = get_device(device)
     C = len(tiles_lr)
     Hp, Wp = tiles_lr[0].shape
     H_hr, W_hr = Hp * scale, Wp * scale
+    if min(Hp, Wp) < 3 or any((max(7, math.ceil(scale * s * 6) | 1)) > min(H_hr, W_hr)
+                                  for s in psf_sigmas):
+        raise ValueError("Tile too small for PSF or smoothing; increase margin")
     if max_vals is None:
-        max_vals = [max(float(np.max(t)), 1.0) for t in tiles_lr]
+        max_vals = [_channel_maximum(t) for t in tiles_lr]
+    elif len(max_vals) != C or not all(math.isfinite(v) and v > 0 for v in max_vals):
+        raise ValueError("max_vals needs one positive finite value per channel")
 
     y_list, z_list = [], []
     for ci in range(C):
-        yn = np.clip(tiles_lr[ci].astype(np.float32) / float(max_vals[ci]), 0.0, 1.0)
+        yn = np.clip(tiles_lr[ci].astype(np.float32, copy=False) / float(max_vals[ci]), 0.0, 1.0)
         y_list.append(yn)
         zi = cv2.resize(yn, (W_hr, H_hr), interpolation=cv2.INTER_LANCZOS4)
         z_list.append(np.clip(zi, 0.0, 1.0))
@@ -218,7 +279,13 @@ def restore_tile_rnd(
     if otf_cache is not None and key in otf_cache:
         OTF, OTF_C = otf_cache[key]
     else:
-        OTF = torch.stack([psf_to_otf(make_gaussian_psf(scale * float(s)), (H_hr, W_hr), dev) for s in psf_sigmas], dim=0)
+        # A spatially varying slide may otherwise retain a different full FFT stack
+        # for every tile. Evict before allocating the next stack, including on GPU.
+        if otf_cache is not None:
+            otf_cache.clear()
+        OTF = torch.empty((C, H_hr, W_hr // 2 + 1), device=dev, dtype=torch.complex64)
+        for ci, sigma in enumerate(psf_sigmas):
+            OTF[ci] = psf_to_otf(make_gaussian_psf(scale * float(sigma)), (H_hr, W_hr), dev)
         OTF_C = torch.conj(OTF)
         if otf_cache is not None:
             otf_cache[key] = (OTF, OTF_C)
@@ -242,7 +309,7 @@ def restore_tile_rnd(
             flat_strength=aniso_flat,
         )
 
-    # Gentle Null-Space edge-contrast lift BEFORE exact final Range Projection
+    # Edge contrast lift before the final regularized correction
     if edge_boost > 0.0:
         ks = int(math.ceil(2.0 * scale * 3.0)) | 1
         ax = torch.arange(ks, device=dev, dtype=torch.float32) - ks // 2
@@ -255,7 +322,7 @@ def restore_tile_rnd(
             Z, n_steps=2, dt=0.10, rho_smooth=2.0 * (scale / 2.0), edge_k=aniso_edge_k, along_strength=0.92, flat_strength=0.25
         )
 
-    # FINAL EXACT RANGE-NULLSPACE PROJECTION: locks A(X*) == Y_raw
+    # Reduce forward residuals before clipping and output quantization.
     X_star = range_nullspace_project(Z, Y, OTF, OTF_C, scale=scale, lam_rn=lam_rn_final, cg_iters=14)
     X_np = X_star.cpu().numpy()
     out = []
@@ -270,8 +337,9 @@ def _interp_grid_sigma(grid: np.ndarray, fy: float, fx: float) -> float:
     gh, gw = grid.shape
     if gh == 1 and gw == 1:
         return float(grid[0, 0])
-    y = float(np.clip(fy * (gh - 1), 0.0, gh - 1))
-    x = float(np.clip(fx * (gw - 1), 0.0, gw - 1))
+    # Calibration reports one estimate per cell, at its centre.
+    y = float(np.clip(fy * gh - 0.5, 0.0, gh - 1))
+    x = float(np.clip(fx * gw - 0.5, 0.0, gw - 1))
     y0, x0 = int(math.floor(y)), int(math.floor(x))
     y1, x1 = min(gh - 1, y0 + 1), min(gw - 1, x0 + 1)
     wy, wx = y - y0, x - x0
@@ -283,6 +351,62 @@ def _interp_grid_sigma(grid: np.ndarray, fy: float, fx: float) -> float:
     )
     # Quantize to 0.01 px to maximize OTF cache hit rate across neighboring tiles
     return round(val, 2)
+
+
+def _reserve_output_files(directory, count, plane_bytes, rollback):
+    """Create private files exclusively and reserve space before any tile is computed."""
+    if not os.fspath(directory):
+        raise ValueError("output_dir must be a nonempty directory path")
+    root = Path(directory).absolute()
+    root.mkdir(parents=True, exist_ok=True)
+    total = plane_bytes * count
+    free = shutil.disk_usage(root).free
+    if free < total:
+        raise OSError(errno.ENOSPC, f"Restoration outputs require {total} bytes, only {free} free", str(root))
+
+    paths = []
+    for idx in range(count):
+        with tempfile.NamedTemporaryFile(
+            dir=root, prefix=f"trueslide-{idx:03d}-", suffix=".raw", delete=False
+        ) as handle:
+            path = Path(handle.name)
+            rollback.callback(path.unlink, missing_ok=True)
+            paths.append(path)
+            # Avoid late SIGBUS on filesystems that support real block reservation.
+            # Other filesystems still receive the free-space check and file sizing.
+            if hasattr(os, "posix_fallocate"):
+                try:
+                    os.posix_fallocate(handle.fileno(), 0, plane_bytes)
+                    continue
+                except OSError as exc:
+                    if exc.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
+                        raise
+            handle.truncate(plane_bytes)
+    return paths
+
+
+def _map_planes(paths, shape, dtype, offset, cleanup):
+    planes = []
+    for path in paths:
+        plane = np.memmap(path, dtype=dtype, mode="r+", shape=shape, offset=offset)
+        cleanup.callback(plane._mmap.close)
+        planes.append(plane)
+    return planes
+
+
+def close_restoration_maps(outputs: Sequence[np.ndarray]) -> None:
+    """Release disk-backed outputs after the last consumer; ordinary arrays are ignored.
+
+    Call only on the original list returned by restore_slide_rnd, after all views have
+    been released. The files stay on disk for the caller or TemporaryDirectory to own.
+    """
+    active = [p for p in outputs if isinstance(p, np.memmap) and not p._mmap.closed]
+    with ExitStack() as to_close:
+        # Register every close first, so even an I/O error cannot leak later maps.
+        for plane in active:
+            to_close.callback(plane._mmap.close)
+        for plane in active:
+            plane.flush()
 
 
 def restore_slide_rnd(
@@ -300,78 +424,121 @@ def restore_slide_rnd(
     device: Optional[str] = None,
     psf_sigma_grid: Optional[Sequence[np.ndarray]] = None,
     progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    output_dir: Optional[Union[str, os.PathLike]] = None,
 ) -> List[np.ndarray]:
     """
-    Seamless overlap-tile full-slide joint multi-channel RND-PhyRestore v2.1.
+    Overlap-tile joint restoration of same-dtype fluorescence channels.
 
-    Supports arbitrary integer scale (2x or 4x), optional spatially varying tile PSF
+    Supports integer scale (2x or 4x), optional spatially varying tile PSF
     grids (`psf_sigma_grid`), and outputs either:
       - `uint16` HDR (for 8-bit inputs default scale=256.0 -> 0..65280; for native 16-bit inputs scale=1.0)
-      - `uint8` compact
-      - `float32` raw precision
+      - `uint8` compact (native uint16 divided by 256, then rounded and clipped)
+      - `float32` raw units
+    Floating inputs use their raw units. No image extrema are used to infer bit depth.
+
+    output_dir=None keeps normal arrays in RAM. Otherwise each returned array is
+    an np.memmap backed by a new raw C-order file under output_dir. Only one
+    horizontal strip is mapped while writing. Inputs and per-tile solver buffers
+    still use RAM. File paths are in plane.filename. Use close_restoration_maps
+    after consuming the outputs and before deleting their directory. The caller
+    owns successful files. Failed calls remove only their own newly created files.
     """
+    _validate_inputs(channels, psf_sigmas, scale, n_outer, lam_rn_inner, lam_rn_final, edge_boost)
+    if not isinstance(tile_core, (int, np.integer)) or tile_core < 1:
+        raise ValueError("tile_core must be a positive integer")
+    if not isinstance(margin, (int, np.integer)) or margin < 0:
+        raise ValueError("margin must be a nonnegative integer")
+    tile_core, margin, scale = int(tile_core), int(margin), int(scale)
     C = len(channels)
     H, W = channels[0].shape
-    in_is_u8 = (channels[0].dtype == np.uint8) or (max(float(np.max(p)) for p in channels) <= 255.0)
+    if psf_sigma_grid is not None:
+        if len(psf_sigma_grid) != C:
+            raise ValueError("Supply one sigma grid per channel")
+        for grid in psf_sigma_grid:
+            if (not isinstance(grid, np.ndarray) or grid.ndim != 2 or not grid.size
+                    or not np.isfinite(grid).all() or np.any(grid <= 0)):
+                raise ValueError("Each sigma grid must be 2D, nonempty, finite and positive")
+    in_dtype = channels[0].dtype
     if uint16_scale is None:
-        uint16_scale = 256.0 if in_is_u8 else 1.0
-    max_vals = [max(float(np.max(p)), 1.0) for p in channels]
-    clip_hi = 255.0 if in_is_u8 else 65535.0
+        uint16_scale = 256.0 if in_dtype == np.uint8 else 1.0
+    elif not math.isfinite(uint16_scale) or uint16_scale <= 0:
+        raise ValueError("uint16_scale must be finite and positive")
+    uint8_scale = 1.0 / 256.0 if in_dtype == np.uint16 else 1.0
+    max_vals = [_channel_maximum(p) for p in channels]
+    clip_hi = float(np.iinfo(in_dtype).max) if in_dtype.kind == "u" else None
 
     dtype_map = {"uint16": np.uint16, "uint8": np.uint8, "float32": np.float32}
-    if out_dtype not in dtype_map:
+    if not isinstance(out_dtype, str) or out_dtype not in dtype_map:
         raise ValueError(f"Unsupported out_dtype={out_dtype!r}; choose from {list(dtype_map)}")
     np_dt = dtype_map[out_dtype]
 
-    outs = [np.empty((H * scale, W * scale), dtype=np_dt) for _ in range(C)]
-    padded = [np.pad(p.astype(np.float32), ((margin, margin), (margin, margin)), mode="reflect") for p in channels]
+    output_shape = (H * scale, W * scale)
+    row_bytes = output_shape[1] * np.dtype(np_dt).itemsize
 
     otf_cache: Dict = {}
     n_tiles = math.ceil(H / tile_core) * math.ceil(W / tile_core)
     done = 0
     t0 = time.time()
 
-    for y0 in range(0, H, tile_core):
-        y1 = min(H, y0 + tile_core)
-        for x0 in range(0, W, tile_core):
-            x1 = min(W, x0 + tile_core)
-            tiles = [padded[ci][y0 : y1 + 2 * margin, x0 : x1 + 2 * margin] for ci in range(C)]
-            if psf_sigma_grid is not None:
-                fy = 0.5 * (y0 + y1) / max(float(H), 1.0)
-                fx = 0.5 * (x0 + x1) / max(float(W), 1.0)
-                tile_sigmas = [_interp_grid_sigma(psf_sigma_grid[ci], fy, fx) for ci in range(C)]
-            else:
-                tile_sigmas = psf_sigmas
-            res_list = restore_tile_rnd(
-                tiles,
-                tile_sigmas,
-                max_vals=max_vals,
-                scale=scale,
-                n_outer=n_outer,
-                lam_rn_inner=lam_rn_inner,
-                lam_rn_final=lam_rn_final,
-                edge_boost=edge_boost,
-                clip_max=clip_hi,
-                device=device,
-                otf_cache=otf_cache,
-            )
-            ms = margin * scale
-            for ci in range(C):
-                core = res_list[ci][ms : ms + (y1 - y0) * scale, ms : ms + (x1 - x0) * scale]
-                if out_dtype == "uint16":
-                    outs[ci][y0 * scale : y1 * scale, x0 * scale : x1 * scale] = np.rint(
-                        np.clip(core * uint16_scale, 0.0, 65535.0)
-                    ).astype(np.uint16)
-                elif out_dtype == "uint8":
-                    outs[ci][y0 * scale : y1 * scale, x0 * scale : x1 * scale] = np.rint(
-                        np.clip(core, 0.0, 255.0)
-                    ).astype(np.uint8)
+    with ExitStack() as rollback:
+        if output_dir is None:
+            outs = [np.empty(output_shape, dtype=np_dt) for _ in range(C)]
+            paths = []
+        else:
+            paths = _reserve_output_files(output_dir, C, row_bytes * output_shape[0], rollback)
+        for y0 in range(0, H, tile_core):
+            y1 = min(H, y0 + tile_core)
+            with ExitStack() as band_cleanup:
+                if paths:
+                    band = _map_planes(
+                        paths, ((y1 - y0) * scale, W * scale), np_dt, y0 * scale * row_bytes,
+                        band_cleanup,
+                    )
                 else:
-                    outs[ci][y0 * scale : y1 * scale, x0 * scale : x1 * scale] = core
-            done += 1
-            if progress_cb is not None:
-                progress_cb(done, n_tiles, time.time() - t0)
-
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return outs
+                    band = [plane[y0 * scale : y1 * scale] for plane in outs]
+                for x0 in range(0, W, tile_core):
+                    x1 = min(W, x0 + tile_core)
+                    tiles = [_tile_with_margin(img, y0, y1, x0, x1, margin) for img in channels]
+                    if psf_sigma_grid is not None:
+                        fy = 0.5 * (y0 + y1) / max(float(H), 1.0)
+                        fx = 0.5 * (x0 + x1) / max(float(W), 1.0)
+                        tile_sigmas = [_interp_grid_sigma(psf_sigma_grid[ci], fy, fx) for ci in range(C)]
+                    else:
+                        tile_sigmas = psf_sigmas
+                    res_list = restore_tile_rnd(
+                        tiles,
+                        tile_sigmas,
+                        max_vals=max_vals,
+                        scale=scale,
+                        n_outer=n_outer,
+                        lam_rn_inner=lam_rn_inner,
+                        lam_rn_final=lam_rn_final,
+                        edge_boost=edge_boost,
+                        clip_max=clip_hi,
+                        device=device,
+                        otf_cache=otf_cache,
+                    )
+                    ms = margin * scale
+                    for ci in range(C):
+                        core = res_list[ci][ms : ms + (y1 - y0) * scale, ms : ms + (x1 - x0) * scale]
+                        if out_dtype == "uint16":
+                            band[ci][:, x0 * scale : x1 * scale] = np.rint(
+                                np.clip(core * uint16_scale, 0.0, 65535.0)
+                            ).astype(np.uint16)
+                        elif out_dtype == "uint8":
+                            band[ci][:, x0 * scale : x1 * scale] = np.rint(
+                                np.clip(core * uint8_scale, 0.0, 255.0)
+                            ).astype(np.uint8)
+                        else:
+                            band[ci][:, x0 * scale : x1 * scale] = core
+                    del core, res_list, tiles
+                    done += 1
+                    if progress_cb is not None:
+                        progress_cb(done, n_tiles, time.time() - t0)
+                if paths:
+                    for plane in band:
+                        plane.flush()
+        if paths:
+            outs = _map_planes(paths, output_shape, np_dt, 0, rollback)
+        rollback.pop_all()  # Ownership of completed files passes to the caller.
+        return outs
